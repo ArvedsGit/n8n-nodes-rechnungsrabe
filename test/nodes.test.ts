@@ -1,0 +1,309 @@
+/**
+ * Runs the built nodes with a small stand-in for n8n's execution context. The HTTP layer is replaced by a fake
+ * that records each request and answers like the Rechnungsrabe API (docs/API.md), so the tests check exactly
+ * what the node sends and how it turns answers into items, files and errors.
+ */
+import { createHmac } from 'crypto';
+import { describe, expect, it } from 'vitest';
+import type { IDataObject } from 'n8n-workflow';
+import { NodeApiError } from 'n8n-workflow';
+
+import { Rechnungsrabe } from '../nodes/Rechnungsrabe/Rechnungsrabe.node';
+import { RechnungsrabeTrigger } from '../nodes/Rechnungsrabe/RechnungsrabeTrigger.node';
+import { amount, describeProblem, invoiceFromFields, verifySignature } from '../nodes/Rechnungsrabe/GenericFunctions';
+
+interface Call {
+	method: string;
+	url: string;
+	body?: unknown;
+	qs?: IDataObject;
+	headers?: IDataObject;
+}
+
+type Answer = (c: Call) => unknown;
+
+function context(params: IDataObject, answer: Answer, opts: { binary?: Record<string, Buffer>; staticData?: IDataObject } = {}) {
+	const calls: Call[] = [];
+	const staticData = opts.staticData ?? {};
+	const get = (name: string, fallback?: unknown) => {
+		const parts = name.split('.');
+		let v: unknown = params;
+		for (const p of parts) v = (v as IDataObject | undefined)?.[p];
+		return v === undefined ? fallback : v;
+	};
+	const node = { name: 'Rechnungsrabe', type: 'rechnungsrabe', typeVersion: 1, position: [0, 0], parameters: {} };
+	const ctx = {
+		calls,
+		staticData,
+		getInputData: () => [{ json: { orderId: 'o-1' }, binary: opts.binary ? Object.fromEntries(Object.keys(opts.binary).map((k) => [k, { data: '', mimeType: 'application/pdf' }])) : undefined }],
+		getNodeParameter: (name: string, _i?: number | string, fallback?: unknown) => get(name, typeof _i === 'string' ? _i : fallback),
+		getCredentials: async () => ({ apiKey: 'rr_live_x', baseUrl: 'https://api.example.test/v1/', language: 'de' }),
+		getNode: () => node,
+		continueOnFail: () => false,
+		getWorkflowStaticData: () => staticData,
+		getNodeWebhookUrl: () => 'https://n8n.example.org/webhook/abc/webhook',
+		getWorkflow: () => ({ id: 'w1', name: 'Stripe → E-Rechnung' }),
+		helpers: {
+			httpRequestWithAuthentication: async (_cred: string, req: IDataObject) => {
+				const c: Call = { method: req.method as string, url: req.url as string, body: req.body, qs: req.qs as IDataObject, headers: req.headers as IDataObject };
+				calls.push(c);
+				const res = answer(c);
+				if (res instanceof Error) throw res;
+				return res;
+			},
+			assertBinaryData: (_i: number, prop: string) => {
+				if (!opts.binary?.[prop]) throw new Error(`no binary ${prop}`);
+			},
+			getBinaryDataBuffer: async (_i: number, prop: string) => opts.binary![prop],
+			prepareBinaryData: async (data: Buffer, fileName: string, mimeType: string) => ({ data: data.toString('base64'), fileName, mimeType }),
+			returnJsonArray: (a: IDataObject[]) => a.map((json) => ({ json })),
+		},
+	};
+	return ctx;
+}
+
+function httpError(status: number, data: unknown) {
+	return Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data } });
+}
+
+const invoice = (o: IDataObject = {}) => ({ id: 'inv_1', object: 'invoice', status: 'created', number: 'RE-1', format: 'zugferd', ...o });
+
+describe('helpers', () => {
+	it('amounts are sent as text without float noise', () => {
+		expect(amount(19.99)).toBe('19.99');
+		expect(amount(0.1 + 0.2)).toBe('0.3');
+		expect(amount(1e-7)).toBe('0.0000001');
+		expect(amount('1234.50')).toBe('1234.50');
+		expect(amount('')).toBeUndefined();
+		expect(() => amount(Number.NaN)).toThrow();
+	});
+
+	it('field mode builds the documented request body', () => {
+		const body = invoiceFromFields({
+			number: 'RE-2027-1',
+			issueDate: '2027-01-15',
+			buyerName: 'Kunde GmbH',
+			buyerEmail: 'rechnung@kunde.example',
+			buyerStreet: 'Weg 1',
+			buyerPostcode: '10115',
+			buyerCity: 'Berlin',
+			buyerCountry: 'de',
+			buyerReference: '04011000-12345-03',
+			lines: [{ name: 'Beratung', quantity: 2.5, unit: 'HUR', unitPrice: 120, vatRate: 19, description: '' }],
+			additional: { externalId: 'stripe:in_1', notes: 'Danke!\n\nZweite Zeile', skonto: '2 % 10 Tage', periodStart: '2027-01-01T00:00:00.000+01:00', template: 'klassisch' },
+		});
+		expect(body).toEqual({
+			number: 'RE-2027-1',
+			issueDate: '2027-01-15',
+			buyerReference: '04011000-12345-03',
+			externalId: 'stripe:in_1',
+			skonto: '2 % 10 Tage',
+			notes: ['Danke!', 'Zweite Zeile'],
+			buyer: { name: 'Kunde GmbH', email: 'rechnung@kunde.example', address: { line1: 'Weg 1', postcode: '10115', city: 'Berlin', country: 'DE' } },
+			lines: [{ name: 'Beratung', unit: 'HUR', quantity: '2.5', unitPrice: '120', vatRate: '19' }],
+			period: { start: '2027-01-01' },
+			design: { template: 'klassisch' },
+		});
+	});
+
+	it('problem details become a readable list with fix links', () => {
+		const d = describeProblem({
+			code: 'VALIDATION_FAILED',
+			detail: 'Die E-Rechnung ist nicht gültig.',
+			issues: [
+				{ code: 'FIELD_REQUIRED', path: 'buyer.address.city', message: 'Ort fehlt' },
+				{ code: 'BR-DE-15', rule: 'BR-DE-15', message: 'Leitweg-ID fehlt', helpUrl: 'https://rechnungsrabe.de/tools/fehlercodes/br-de-15' },
+			],
+		});
+		expect(d.message).toBe('Die E-Rechnung ist nicht gültig. (VALIDATION_FAILED)');
+		expect(d.description).toBe('• buyer.address.city: Ort fehlt\n• Leitweg-ID fehlt [BR-DE-15] → https://rechnungsrabe.de/tools/fehlercodes/br-de-15');
+	});
+
+	it('signature check works like the server (webhooks.ts) and rejects old or forged events', () => {
+		const secret = 'whsec_abc';
+		const body = '{"id":"evt_1","type":"received.created"}';
+		const t = 1_800_000_000;
+		const v1 = createHmac('sha256', secret).update(`${t}.${body}`).digest('hex');
+		expect(verifySignature(secret, `t=${t},v1=${v1}`, body, t + 10)).toBe(true);
+		expect(verifySignature(secret, `t=${t},v1=${v1}`, body, t + 301)).toBe(false);
+		expect(verifySignature(secret, `t=${t},v1=${v1}`, body + ' ', t)).toBe(false);
+		expect(verifySignature('whsec_other', `t=${t},v1=${v1}`, body, t)).toBe(false);
+		expect(verifySignature(secret, undefined, body, t)).toBe(false);
+	});
+});
+
+describe('Rechnungsrabe node', () => {
+	const node = new Rechnungsrabe();
+
+	it('create + send (auto) + PDF as binary', async () => {
+		const ctx = context(
+			{
+				resource: 'invoice', operation: 'create', inputMode: 'json',
+				invoiceJson: '{"number":"RE-1","buyer":{"name":"K"},"lines":[]}',
+				idempotencyKey: 'order-1', sendAfterCreate: true, sendChannel: 'auto', sendTo: '', downloadFiles: 'main',
+			},
+			(c) => {
+				if (c.method === 'POST' && c.url.endsWith('/invoices')) return invoice();
+				if (c.method === 'POST' && c.url.endsWith('/invoices/inv_1/send')) return invoice({ status: 'sent', channel: 'email' });
+				if (c.method === 'GET' && c.url.endsWith('/invoices/inv_1/pdf')) return { body: Buffer.from('%PDF-1.7'), headers: { 'content-disposition': 'attachment; filename="RE-1.pdf"' } };
+				throw new Error(`unexpected ${c.method} ${c.url}`);
+			},
+		);
+		const [items] = await node.execute.call(ctx as never);
+		expect(ctx.calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			'POST https://api.example.test/v1/invoices',
+			'POST https://api.example.test/v1/invoices/inv_1/send',
+			'GET https://api.example.test/v1/invoices/inv_1/pdf',
+		]);
+		expect(ctx.calls[0].headers?.['Idempotency-Key']).toBe('order-1');
+		expect(ctx.calls[1].body).toEqual({ channel: 'auto' });
+		expect(items[0].json.status).toBe('sent');
+		expect(items[0].binary?.pdf).toMatchObject({ fileName: 'RE-1.pdf', mimeType: 'application/pdf' });
+	});
+
+	it('test key: files come inline, no extra download, base64 removed from JSON', async () => {
+		const ctx = context(
+			{ resource: 'invoice', operation: 'create', inputMode: 'json', invoiceJson: { number: 'X' }, downloadFiles: 'both' },
+			() => ({ id: null, mode: 'test', status: 'created', number: 'TEST-X', format: 'zugferd', content: { pdf: { base64: 'JVBERg==' }, xml: { base64: 'PHg+' } } }),
+		);
+		const [items] = await node.execute.call(ctx as never);
+		expect(ctx.calls).toHaveLength(1);
+		expect(Object.keys(items[0].binary ?? {})).toEqual(['pdf', 'xml']);
+		expect(items[0].json.content).toBeUndefined();
+	});
+
+	it('invalid invoice data: the error lists every issue with its path and help link', async () => {
+		const ctx = context(
+			{ resource: 'invoice', operation: 'check', inputMode: 'json', invoiceJson: '{}' },
+			() => httpError(422, { code: 'INVOICE_INVALID', detail: 'Rechnung ungültig', issues: [{ code: 'FIELD_REQUIRED', path: 'number', message: 'Rechnungsnummer fehlt' }] }),
+		);
+		const err = await node.execute.call(ctx as never).catch((e) => e);
+		expect(err).toBeInstanceOf(NodeApiError);
+		expect(err.message).toBe('Rechnung ungültig (INVOICE_INVALID)');
+		expect(err.description).toContain('number: Rechnungsnummer fehlt');
+	});
+
+	it('validate a file: sends the raw bytes; "fail on invalid" stops with the findings', async () => {
+		const pdf = Buffer.from('%PDF-1.7 test');
+		const answer = () => ({
+			object: 'validation', valid: false, headline: 'Die E-Rechnung ist ungültig.',
+			findings: [{ level: 'error', code: 'BR-CO-10', title: 'Summe der Positionen stimmt nicht', helpUrl: 'https://rechnungsrabe.de/tools/fehlercodes/br-co-10' }],
+		});
+		const ok = context({ resource: 'file', operation: 'validate', binaryPropertyName: 'data', failOnInvalid: false }, answer, { binary: { data: pdf } });
+		const [items] = await node.execute.call(ok as never);
+		expect(ok.calls[0]).toMatchObject({ method: 'POST', url: 'https://api.example.test/v1/validate', body: pdf });
+		expect(ok.calls[0].headers?.['Content-Type']).toBe('application/octet-stream');
+		expect(items[0].json.valid).toBe(false);
+
+		const strict = context({ resource: 'file', operation: 'validate', binaryPropertyName: 'data', failOnInvalid: true }, answer, { binary: { data: pdf } });
+		const err = await node.execute.call(strict as never).catch((e) => e);
+		expect(err.message).toBe('Die E-Rechnung ist ungültig.');
+		expect(err.description).toContain('[BR-CO-10] Summe der Positionen stimmt nicht → https://rechnungsrabe.de/tools/fehlercodes/br-co-10');
+	});
+
+	it('get many pages through the list with "before"', async () => {
+		const page = (n: number, from: number) => Array.from({ length: n }, (_, k) => ({ id: `r${from + k}`, receivedAt: `2027-01-${String(30 - from - k).padStart(2, '0')}T00:00:00Z` }));
+		const ctx = context({ resource: 'received', operation: 'getAll', returnAll: true, since: '' }, (c) =>
+			c.qs?.before ? { data: page(2, 100), hasMore: false } : { data: page(100, 0), hasMore: true },
+		);
+		const [items] = await node.execute.call(ctx as never);
+		expect(items).toHaveLength(102);
+		expect(ctx.calls[1].qs?.before).toBe(page(100, 0)[99].receivedAt);
+	});
+
+	it('lookups call the matching endpoint', async () => {
+		const ctx = context({ resource: 'lookup', operation: 'peppol', peppolBy: 'leitwegId', peppolValue: '991-12345-67' }, () => ({ reachable: true }));
+		await node.execute.call(ctx as never);
+		expect(ctx.calls[0]).toMatchObject({ method: 'POST', url: 'https://api.example.test/v1/peppol/lookup', body: { leitwegId: '991-12345-67' } });
+	});
+	it('saved customer, payment with idempotency, cancel and reminder', async () => {
+		let ctx = context({ resource: 'customer', operation: 'create', name: 'K AG', additionalFields: { number: 'K-1', city: 'Berlin' } }, () => ({ id: 'cus_1' }));
+		await node.execute.call(ctx as never);
+		expect(ctx.calls[0]).toMatchObject({ method: 'POST', url: 'https://api.example.test/v1/customers', body: { name: 'K AG', number: 'K-1', address: { city: 'Berlin', country: 'DE' } } });
+		ctx = context({ resource: 'invoice', operation: 'recordPayment', invoiceId: 'inv_1', paymentAmount: '1785.00', paymentReference: 'pi_1' }, () => ({ id: 'pay_1' }));
+		await node.execute.call(ctx as never);
+		expect(ctx.calls[0]).toMatchObject({ method: 'POST', url: 'https://api.example.test/v1/invoices/inv_1/payments', body: { amount: '1785.00', reference: 'pi_1' }, headers: { 'Idempotency-Key': 'pi_1' } });
+		ctx = context({ resource: 'invoice', operation: 'cancel', invoiceId: 'inv_1', cancelReason: 'storniert' }, () => ({ id: 'inv_2' }));
+		await node.execute.call(ctx as never);
+		expect(ctx.calls[0]).toMatchObject({ url: 'https://api.example.test/v1/invoices/inv_1/credit-notes', body: { reason: 'storniert' } });
+		ctx = context({ resource: 'invoice', operation: 'sendReminder', invoiceId: 'inv_1', reminderStage: 2 }, () => ({ stage: 2 }));
+		await node.execute.call(ctx as never);
+		expect(ctx.calls[0]).toMatchObject({ url: 'https://api.example.test/v1/invoices/inv_1/reminders', body: { stage: 2 } });
+	});
+});
+
+describe('Rechnungsrabe Trigger', () => {
+	const trigger = new RechnungsrabeTrigger();
+	const hooks = trigger.webhookMethods.default;
+
+	it('registers a webhook for the chosen events and keeps id + secret; removes it again', async () => {
+		const ctx = context({ events: ['received.created', 'invoice.sent'] }, (c) => {
+			if (c.method === 'POST') return { id: 'wh_1', url: 'https://n8n.example.org/webhook/abc/webhook', events: ['received.created', 'invoice.sent'], secret: 'whsec_1' };
+			if (c.method === 'GET') return { data: [{ id: 'wh_1', url: 'https://n8n.example.org/webhook/abc/webhook', events: ['invoice.sent', 'received.created'] }] };
+			if (c.method === 'DELETE') return { deleted: true };
+			return undefined;
+		});
+		expect(await hooks.checkExists.call(ctx as never)).toBe(false);
+		expect(await hooks.create.call(ctx as never)).toBe(true);
+		expect(ctx.calls[0].body).toEqual({ url: 'https://n8n.example.org/webhook/abc/webhook', events: ['received.created', 'invoice.sent'], description: 'n8n: Stripe → E-Rechnung' });
+		expect(ctx.staticData).toEqual({ webhookId: 'wh_1', webhookSecret: 'whsec_1' });
+		expect(await hooks.checkExists.call(ctx as never)).toBe(true);
+		expect(await hooks.delete.call(ctx as never)).toBe(true);
+		expect(ctx.calls.at(-1)).toMatchObject({ method: 'DELETE', url: 'https://api.example.test/v1/webhooks/wh_1' });
+		expect(ctx.staticData).toEqual({});
+	});
+
+	it('only signed events start the workflow', async () => {
+		const secret = 'whsec_1';
+		const event = { id: 'evt_1', object: 'event', type: 'received.created', createdAt: '2027-01-15T10:00:00Z', data: { id: 'r1', number: 'ER-7' } };
+		const raw = JSON.stringify(event);
+		const now = Math.floor(Date.now() / 1000);
+		const sig = `t=${now},v1=${createHmac('sha256', secret).update(`${now}.${raw}`).digest('hex')}`;
+		const run = async (signature: string) => {
+			let status = 200;
+			const ctx = {
+				...context({ output: 'data' }, () => undefined, { staticData: { webhookId: 'wh_1', webhookSecret: secret } }),
+				getRequestObject: () => ({ rawBody: Buffer.from(raw), body: event }),
+				getHeaderData: () => ({ 'rechnungsrabe-signature': signature }),
+				getResponseObject: () => ({ status: (s: number) => ({ send: () => (status = s) }) }),
+			};
+			const res = await trigger.webhook.call(ctx as never);
+			return { res, status };
+		};
+		const good = await run(sig);
+		expect(good.res.workflowData?.[0][0].json).toEqual({ id: 'r1', number: 'ER-7', event: 'received.created', eventId: 'evt_1', eventCreatedAt: '2027-01-15T10:00:00Z' });
+		const bad = await run(sig.replace(/v1=(.)/, (_m, c: string) => `v1=${c === '0' ? '1' : '0'}`));
+		expect(bad.res).toEqual({ noWebhookResponse: true });
+		expect(bad.status).toBe(401);
+	});
+
+	it('refuses an http webhook address before calling the API', async () => {
+		const ctx = { ...context({ events: ['invoice.sent'] }, () => undefined), getNodeWebhookUrl: () => 'http://localhost:5678/webhook/x' };
+		await expect(hooks.create.call(ctx as never)).rejects.toThrow(/https/);
+		expect(ctx.calls).toHaveLength(0);
+	});
+});
+
+describe('workflow templates', () => {
+	// Vite's import.meta.glob keeps the test free of fs/path (n8n's cloud lint forbids them in the package).
+	const templates = (import.meta as unknown as { glob: (p: string, o: object) => Record<string, string> }).glob('../templates/*.json', { eager: true, query: '?raw', import: 'default' });
+	const known: Record<string, Set<string>> = {
+		'n8n-nodes-rechnungsrabe.rechnungsrabe': new Set(new Rechnungsrabe().description.properties.map((p) => p.name)),
+		'n8n-nodes-rechnungsrabe.rechnungsrabeTrigger': new Set(new RechnungsrabeTrigger().description.properties.map((p) => p.name)),
+	};
+	expect(Object.keys(templates).length).toBeGreaterThanOrEqual(3);
+	for (const [file, raw] of Object.entries(templates)) {
+		it(`${file}: our nodes only use existing parameters, connections point to existing nodes`, () => {
+			const wf = JSON.parse(raw) as { nodes: Array<{ name: string; type: string; parameters: IDataObject }>; connections: Record<string, { main: Array<Array<{ node: string }>> }> };
+			const names = new Set(wf.nodes.map((n) => n.name));
+			for (const n of wf.nodes) {
+				if (!known[n.type]) continue;
+				for (const p of Object.keys(n.parameters)) expect(known[n.type].has(p), `${n.name}.${p}`).toBe(true);
+			}
+			for (const [from, c] of Object.entries(wf.connections)) {
+				expect(names.has(from)).toBe(true);
+				for (const out of c.main) for (const t of out) expect(names.has(t.node), t.node).toBe(true);
+			}
+		});
+	}
+});

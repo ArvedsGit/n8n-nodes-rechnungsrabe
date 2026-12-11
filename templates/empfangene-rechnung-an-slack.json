@@ -1,0 +1,72 @@
+{
+  "name": "Empfangene E-Rechnung → Slack-Nachricht",
+  "nodes": [
+    {
+      "parameters": {
+        "events": [
+          "received.created"
+        ],
+        "output": "data"
+      },
+      "name": "Rechnung empfangen",
+      "type": "n8n-nodes-rechnungsrabe.rechnungsrabeTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "",
+      "credentials": {
+        "rechnungsrabeApi": {
+          "id": "",
+          "name": "Rechnungsrabe API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "#buchhaltung"
+        },
+        "text": "={{ '📥 ' + $json.seller.name + ': Rechnung ' + $json.number + ' über ' + $json.amountDue + ' ' + $json.currency + ($json.validation === 'valid' ? ' ✅ gültig' : ' ⚠️ ' + $json.validation) }}",
+        "otherOptions": {}
+      },
+      "name": "Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        280,
+        0
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Rechnung empfangen": {
+      "main": [
+        [
+          {
+            "node": "Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Meldet jede empfangene E-Rechnung (Peppol oder E-Mail) mit Prüfergebnis in Slack."
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "name": "Stripe → E-Rechnung (ZUGFeRD) mit Versand",
+  "nodes": [
+    {
+      "parameters": {
+        "events": [
+          "invoice.paid"
+        ]
+      },
+      "name": "Stripe: Rechnung bezahlt",
+      "type": "n8n-nodes-base.stripeTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "",
+      "credentials": {
+        "stripeApi": {
+          "id": "",
+          "name": "Stripe"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "invoice",
+        "operation": "create",
+        "inputMode": "json",
+        "invoiceJson": "={{ JSON.stringify({\n  number: $json.data.object.number,\n  issueDate: DateTime.fromSeconds($json.data.object.created, { zone: 'Europe/Berlin' }).toISODate(),\n  externalId: 'stripe:' + $json.data.object.id,\n  currency: $json.data.object.currency.toUpperCase(),\n  buyer: {\n    name: $json.data.object.customer_name,\n    email: $json.data.object.customer_email,\n    vatId: ($json.data.object.customer_tax_ids || [])[0]?.value,\n    address: {\n      line1: $json.data.object.customer_address?.line1,\n      postcode: $json.data.object.customer_address?.postal_code,\n      city: $json.data.object.customer_address?.city,\n      country: $json.data.object.customer_address?.country\n    }\n  },\n  lines: $json.data.object.lines.data.map(l => ({\n    name: l.description,\n    quantity: String(l.quantity || 1),\n    unit: 'C62',\n    unitPrice: String(+(l.amount / 100 / (l.quantity || 1)).toFixed(6)),\n    vatRate: '19'\n  })),\n  notes: ['Bereits bezahlt über Stripe.']\n}) }}",
+        "sendAfterCreate": true,
+        "sendChannel": "auto",
+        "downloadFiles": "main",
+        "idempotencyKey": "={{ 'stripe-' + $json.data.object.id }}"
+      },
+      "name": "E-Rechnung erzeugen und senden",
+      "type": "n8n-nodes-rechnungsrabe.rechnungsrabe",
+      "typeVersion": 1,
+      "position": [
+        280,
+        0
+      ],
+      "credentials": {
+        "rechnungsrabeApi": {
+          "id": "",
+          "name": "Rechnungsrabe API"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Stripe: Rechnung bezahlt": {
+      "main": [
+        [
+          {
+            "node": "E-Rechnung erzeugen und senden",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Bezahlte Stripe-Rechnung → gültige E-Rechnung (Nummer aus Stripe), automatisch per Peppol oder E-Mail. Steuersatz und Preise (netto/brutto) vor dem Einsatz an Ihre Stripe-Einstellungen anpassen."
+  }
+}

@@ -1,0 +1,184 @@
+{
+  "name": "Eingangsrechnung per E-Mail → prüfen → ablegen oder melden",
+  "nodes": [
+    {
+      "parameters": {
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]"
+        },
+        "downloadAttachments": true
+      },
+      "name": "Rechnungspostfach (IMAP)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "credentials": {
+        "imap": {
+          "id": "",
+          "name": "IMAP"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "read",
+        "binaryPropertyName": "attachment_0",
+        "validate": true
+      },
+      "name": "E-Rechnung auslesen und prüfen",
+      "type": "n8n-nodes-rechnungsrabe.rechnungsrabe",
+      "typeVersion": 1,
+      "position": [
+        280,
+        0
+      ],
+      "credentials": {
+        "rechnungsrabeApi": {
+          "id": "",
+          "name": "Rechnungsrabe API"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "valid",
+              "leftValue": "={{ $json.validation.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Gültig?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        560,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "content": "Gültige Rechnung: hier ablegen (z. B. Google Drive, DATEV Upload Mail, Buchhaltungs-Tool). Felder: $json.invoice.seller.name, $json.amountDue, $json.invoice.payment.iban …",
+        "height": 160,
+        "width": 300
+      },
+      "name": "Ablage",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        820,
+        -200
+      ]
+    },
+    {
+      "parameters": {},
+      "name": "Ablegen (Platzhalter)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        840,
+        -60
+      ]
+    },
+    {
+      "parameters": {},
+      "name": "Absender informieren (Platzhalter)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        840,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "Ungültig oder keine E-Rechnung: $json.validation.findings enthält je Fehler Regel, Erklärung und helpUrl mit der Lösung – direkt an den Absender weitergeben.",
+        "height": 160,
+        "width": 300
+      },
+      "name": "Hinweis",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        820,
+        260
+      ]
+    }
+  ],
+  "connections": {
+    "Rechnungspostfach (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "E-Rechnung auslesen und prüfen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "E-Rechnung auslesen und prüfen": {
+      "main": [
+        [
+          {
+            "node": "Gültig?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Absender informieren (Platzhalter)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gültig?": {
+      "main": [
+        [
+          {
+            "node": "Ablegen (Platzhalter)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Absender informieren (Platzhalter)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Liest jede Rechnung aus dem Rechnungspostfach aus, prüft sie nach EN 16931/XRechnung und trennt gültige von fehlerhaften."
+  }
+}
