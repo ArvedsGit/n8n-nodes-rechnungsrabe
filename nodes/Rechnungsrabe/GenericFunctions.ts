@@ -32,9 +32,18 @@ export interface FileResponse {
 	headers: Record<string, string>;
 }
 
+/** Base URL from the credentials; only https, so the API key never travels unencrypted (security review 11.12.2026). */
 export async function baseUrl(ctx: Ctx): Promise<string> {
 	const c = await ctx.getCredentials(CREDENTIALS);
-	return (((c.baseUrl as string) || DEFAULT_BASE_URL) as string).replace(/\/+$/, '');
+	return checkedBaseUrl(c.baseUrl as string | undefined);
+}
+
+export function checkedBaseUrl(raw: string | undefined): string {
+	const u = ((raw || DEFAULT_BASE_URL) as string).trim().replace(/\/+$/, '');
+	if (!/^https:\/\/[^/\s]+/i.test(u)) {
+		throw new Error('Rechnungsrabe: the Base URL must start with https:// (the API key is never sent unencrypted).');
+	}
+	return u;
 }
 
 /** One API call with the stored API key. API errors become NodeApiError with the findings in the description. */
@@ -112,9 +121,21 @@ function parseMaybe(v: unknown): unknown {
 }
 
 function toNodeApiError(ctx: Ctx, error: unknown, itemIndex?: number): NodeApiError {
-	const e = error as { response?: { data?: unknown; body?: unknown }; cause?: { response?: { data?: unknown } } };
-	const data = e?.response?.data ?? e?.response?.body ?? e?.cause?.response?.data;
+	const e = error as {
+		response?: { data?: unknown; body?: unknown };
+		cause?: { response?: { data?: unknown } };
+		context?: { data?: unknown };
+	};
+	const data = e?.response?.data ?? e?.response?.body ?? e?.cause?.response?.data ?? e?.context?.data;
 	const { message, description } = describeProblem(data);
+	// httpRequestWithAuthentication already throws a NodeApiError, and wrapping it again
+	// returns that same object unchanged: put our readable text on it directly.
+	if (error instanceof NodeApiError) {
+		if (message) error.message = message;
+		if (description) error.description = description;
+		if (itemIndex !== undefined) error.context = { ...error.context, itemIndex };
+		return error;
+	}
 	return new NodeApiError(ctx.getNode(), error as JsonObject, {
 		...(message ? { message } : {}),
 		...(description ? { description } : {}),

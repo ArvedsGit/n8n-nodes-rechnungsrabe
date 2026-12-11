@@ -10,7 +10,7 @@ import { NodeApiError } from 'n8n-workflow';
 
 import { Rechnungsrabe } from '../nodes/Rechnungsrabe/Rechnungsrabe.node';
 import { RechnungsrabeTrigger } from '../nodes/Rechnungsrabe/RechnungsrabeTrigger.node';
-import { amount, describeProblem, invoiceFromFields, verifySignature } from '../nodes/Rechnungsrabe/GenericFunctions';
+import { amount, checkedBaseUrl, describeProblem, invoiceFromFields, verifySignature } from '../nodes/Rechnungsrabe/GenericFunctions';
 
 interface Call {
 	method: string;
@@ -183,6 +183,20 @@ describe('Rechnungsrabe node', () => {
 		expect(err.description).toContain('number: Rechnungsnummer fehlt');
 	});
 
+	it('real n8n: the request helper already throws a NodeApiError – our readable text still wins', async () => {
+		const problem = { code: 'INVOICE_INVALID', detail: 'Die Rechnungsdaten sind unvollständig oder fehlerhaft.', issues: [{ code: 'FIELD_REQUIRED', path: 'lines', message: 'Die Rechnung braucht mindestens eine Position („lines“).', rule: 'BG-25' }] };
+		const n8nNode = { name: 'Rechnungsrabe', type: 'rechnungsrabe', typeVersion: 1, position: [0, 0] as [number, number], parameters: {} };
+		const ctx = context(
+			{ resource: 'invoice', operation: 'check', inputMode: 'json', invoiceJson: '{}' },
+			() => new NodeApiError(n8nNode, httpError(422, problem) as never),
+		);
+		const err = await node.execute.call(ctx as never).catch((e) => e);
+		expect(err).toBeInstanceOf(NodeApiError);
+		expect(err.message).toBe('Die Rechnungsdaten sind unvollständig oder fehlerhaft. (INVOICE_INVALID)');
+		expect(err.description).toContain('lines: Die Rechnung braucht mindestens eine Position');
+		expect(err.description).toContain('[BG-25]');
+	});
+
 	it('validate a file: sends the raw bytes; "fail on invalid" stops with the findings', async () => {
 		const pdf = Buffer.from('%PDF-1.7 test');
 		const answer = () => ({
@@ -343,4 +357,13 @@ describe('workflow templates', () => {
 			}
 		});
 	}
+});
+
+describe('Base URL', () => {
+	it('only https; default when empty', () => {
+		expect(checkedBaseUrl(undefined)).toBe('https://api.rechnungsrabe.de/v1');
+		expect(checkedBaseUrl('https://example.supabase.co/functions/v1/api/v1/')).toBe('https://example.supabase.co/functions/v1/api/v1');
+		expect(() => checkedBaseUrl('http://api.rechnungsrabe.de/v1')).toThrow(/https/);
+		expect(() => checkedBaseUrl('ftp://x')).toThrow(/https/);
+	});
 });

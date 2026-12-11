@@ -47,6 +47,7 @@ export class RechnungsrabeTrigger implements INodeType {
 					{ name: 'Full Event', value: 'event', description: 'The event as sent: ID, type, createdAt, data' },
 				],
 				default: 'data',
+				required: true,
 			},
 			{
 				displayName:
