@@ -230,6 +230,43 @@ describe('Rechnungsrabe node', () => {
 		await node.execute.call(ctx as never);
 		expect(ctx.calls[0]).toMatchObject({ url: 'https://api.example.test/v1/invoices/inv_1/reminders', body: { stage: 2 } });
 	});
+	it('preview: JSON request, PDF comes back as binary', async () => {
+		const ctx = context(
+			{ resource: 'invoice', operation: 'preview', inputMode: 'json', invoiceJson: '{"buyer":{"name":"K"},"lines":[]}', binaryPropertyOut: 'data' },
+			() => ({ body: Buffer.from('%PDF-1.7'), headers: { 'content-disposition': 'inline; filename="VORSCHAU-1.pdf"' } }),
+		);
+		const [items] = await node.execute.call(ctx as never);
+		expect(ctx.calls[0]).toMatchObject({ method: 'POST', url: 'https://api.example.test/v1/invoices/preview', headers: { 'Content-Type': 'application/json' } });
+		expect(JSON.parse(ctx.calls[0].body as string)).toEqual({ buyer: { name: 'K' }, lines: [] });
+		expect(items[0].binary?.data).toMatchObject({ fileName: 'VORSCHAU-1.pdf', mimeType: 'application/pdf' });
+	});
+	it('recurring: create with schedule + template, pause, resume, end, run now', async () => {
+		let ctx = context(
+			{
+				resource: 'recurring', operation: 'create', interval: 'quarter', intervalCount: 1, startDate: '2027-01-01T00:00:00',
+				period: 'previous', send: true, templateJson: '{"customer":"cus_1","lines":[{"product":"prod_1","quantity":"3"}]}',
+				recurringOptions: { daysUntilDue: 30, externalId: 'V-7', idempotencyKey: 'v-7' },
+			},
+			() => ({ id: 'rec_1', status: 'active' }),
+		);
+		await node.execute.call(ctx as never);
+		expect(ctx.calls[0]).toMatchObject({
+			method: 'POST', url: 'https://api.example.test/v1/recurring-invoices', headers: { 'Idempotency-Key': 'v-7' },
+			body: { interval: 'quarter', intervalCount: 1, startDate: '2027-01-01', period: 'previous', send: true, daysUntilDue: 30, externalId: 'V-7', invoice: { customer: 'cus_1', lines: [{ product: 'prod_1', quantity: '3' }] } },
+		});
+		const steps: Array<[string, string, string, unknown]> = [
+			['pause', 'POST', '/recurring-invoices/rec_1', { status: 'paused' }],
+			['resume', 'POST', '/recurring-invoices/rec_1', { status: 'active' }],
+			['end', 'DELETE', '/recurring-invoices/rec_1', undefined],
+			['run', 'POST', '/recurring-invoices/rec_1/run', undefined],
+		];
+		for (const [operation, method, path, body] of steps) {
+			ctx = context({ resource: 'recurring', operation, recurringId: 'rec_1' }, () => ({ id: 'rec_1' }));
+			await node.execute.call(ctx as never);
+			expect(ctx.calls[0]).toMatchObject({ method, url: `https://api.example.test/v1${path}` });
+			expect(ctx.calls[0].body).toEqual(body);
+		}
+	});
 });
 
 describe('Rechnungsrabe Trigger', () => {

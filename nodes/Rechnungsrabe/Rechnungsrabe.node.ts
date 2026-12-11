@@ -21,6 +21,8 @@ import {
 	productOperations,
 	receivedFields,
 	receivedOperations,
+	recurringFields,
+	recurringOperations,
 	resourceProperty,
 } from './descriptions';
 import type { FileResponse } from './GenericFunctions';
@@ -57,12 +59,14 @@ export class Rechnungsrabe implements INodeType {
 			lookupOperations,
 			customerOperations,
 			productOperations,
+			recurringOperations,
 			...invoiceFields,
 			...fileFields,
 			...receivedFields,
 			...lookupFields,
 			...customerFields,
 			...productFields,
+			...recurringFields,
 		],
 	};
 
@@ -102,10 +106,19 @@ async function run(
 	const one = (json: IDataObject): INodeExecutionData[] => [{ json }];
 
 	if (resource === 'invoice') {
-		if (operation === 'create' || operation === 'check') {
+		if (operation === 'create' || operation === 'check' || operation === 'preview') {
 			const body = invoiceBody.call(this, i);
 			if (operation === 'check') {
 				return one(await apiRequest.call(this, 'POST', '/invoices/check', { body, itemIndex: i }));
+			}
+			if (operation === 'preview') {
+				const res = (await apiRequest.call(this, 'POST', '/invoices/preview', { body, file: true, itemIndex: i })) as FileResponse;
+				const name = fileNameOf(res.headers, 'preview.pdf');
+				const prop = this.getNodeParameter('binaryPropertyOut', i) as string;
+				return [{
+					json: { preview: true, fileName: name },
+					binary: { [prop]: await this.helpers.prepareBinaryData(res.body, name, MIME.pdf) },
+				}];
 			}
 			const key = (this.getNodeParameter('idempotencyKey', i, '') as string).trim();
 			let invoice = (await apiRequest.call(this, 'POST', '/invoices', {
@@ -243,6 +256,41 @@ async function run(
 		if (operation === 'get') return one(await apiRequest.call(this, 'GET', `${path}/${rid}`, { itemIndex: i }));
 		if (operation === 'delete') return one(await apiRequest.call(this, 'DELETE', `${path}/${rid}`, { itemIndex: i }));
 	}
+	if (resource === 'recurring') {
+		if (operation === 'create') {
+			const o = this.getNodeParameter('recurringOptions', i, {}) as IDataObject;
+			const template = recurringTemplate.call(this, i);
+			const body: IDataObject = {
+				interval: this.getNodeParameter('interval', i) as string,
+				intervalCount: this.getNodeParameter('intervalCount', i, 1) as number,
+				startDate: day(this.getNodeParameter('startDate', i) as string),
+				period: this.getNodeParameter('period', i, 'current') as string,
+				send: this.getNodeParameter('send', i, false) as boolean,
+				daysUntilDue: o.daysUntilDue ?? 14,
+				invoice: template,
+			};
+			const end = day(o.endDate as string);
+			if (end) body.endDate = end;
+			if (o.externalId) body.externalId = o.externalId;
+			const key = String(o.idempotencyKey ?? '').trim();
+			return one(await apiRequest.call(this, 'POST', '/recurring-invoices', { body, headers: key ? { 'Idempotency-Key': key } : undefined, itemIndex: i }));
+		}
+		if (operation === 'getAll') {
+			const returnAll = this.getNodeParameter('returnAll', i) as boolean;
+			const limit = returnAll ? undefined : (this.getNodeParameter('limit', i) as number);
+			const filters = this.getNodeParameter('filters', i, {}) as IDataObject;
+			const rows = await apiRequestAll.call(this, '/recurring-invoices', filters, limit, i);
+			return rows.map((json) => ({ json }));
+		}
+		const rid = encodeURIComponent(this.getNodeParameter('recurringId', i) as string);
+		const path = `/recurring-invoices/${rid}`;
+		if (operation === 'get') return one(await apiRequest.call(this, 'GET', path, { itemIndex: i }));
+		if (operation === 'pause') return one(await apiRequest.call(this, 'POST', path, { body: { status: 'paused' }, itemIndex: i }));
+		if (operation === 'resume') return one(await apiRequest.call(this, 'POST', path, { body: { status: 'active' }, itemIndex: i }));
+		if (operation === 'end') return one(await apiRequest.call(this, 'DELETE', path, { itemIndex: i }));
+		if (operation === 'run') return one(await apiRequest.call(this, 'POST', `${path}/run`, { itemIndex: i }));
+	}
+
 	if (resource === 'lookup') {
 		if (operation === 'vatId') {
 			return one(await apiRequest.call(this, 'POST', '/vat-ids/check', { body: { vatId: this.getNodeParameter('vatId', i) as string }, itemIndex: i }));
@@ -296,6 +344,23 @@ function invoiceBody(this: IExecuteFunctions, i: number): IDataObject {
 		lines,
 		additional,
 	});
+}
+
+/** Template of a recurring invoice: JSON, without the fields the schedule sets. */
+function recurringTemplate(this: IExecuteFunctions, i: number): IDataObject {
+	const raw = this.getNodeParameter('templateJson', i);
+	let t: unknown = raw;
+	if (typeof raw !== 'object' || raw === null) {
+		try {
+			t = JSON.parse(String(raw));
+		} catch {
+			throw new NodeOperationError(this.getNode(), 'Invoice Template JSON is not valid JSON', { itemIndex: i });
+		}
+	}
+	if (typeof t !== 'object' || t === null || Array.isArray(t)) {
+		throw new NodeOperationError(this.getNode(), 'Invoice Template JSON must be an object', { itemIndex: i });
+	}
+	return t as IDataObject;
 }
 
 /** Created invoice → binary data: test keys return the files inline, live keys as download links. */

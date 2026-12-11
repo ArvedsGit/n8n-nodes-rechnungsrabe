@@ -14,6 +14,7 @@ export const resourceProperty: INodeProperties = {
 		{ name: 'Lookup', value: 'lookup', description: 'Check VAT IDs, Leitweg-IDs, unit codes and Peppol reachability' },
 		{ name: 'Product', value: 'product', description: 'Saved products and services with price, unit and VAT rate' },
 		{ name: 'Received Invoice', value: 'received', description: 'Invoices your account received (Peppol, e-mail)' },
+		{ name: 'Recurring Invoice', value: 'recurring', description: 'Schedules that create (and optionally send) an e-invoice every week, month, quarter or year' },
 	],
 	default: 'invoice',
 };
@@ -35,6 +36,7 @@ export const invoiceOperations: INodeProperties = {
 		{ name: 'Download File', value: 'download', description: 'Download the PDF, XML or validation report', action: 'Download an e invoice file' },
 		{ name: 'Get', value: 'get', description: 'Get one e-invoice', action: 'Get an e invoice' },
 		{ name: 'Get Many', value: 'getAll', description: 'List e-invoices, newest first', action: 'Get many e invoices' },
+		{ name: 'Preview', value: 'preview', description: 'Render a preview PDF (number VORSCHAU-…) without saving or counting anything', action: 'Preview an e invoice' },
 		{ name: 'Record Payment', value: 'recordPayment', description: 'Mark an e-invoice as (partly) paid', action: 'Record a payment' },
 		{ name: 'Send', value: 'send', description: 'Send an e-invoice by e-mail or Peppol', action: 'Send an e invoice' },
 		{ name: 'Send Reminder', value: 'sendReminder', description: 'Send the next payment reminder or dunning letter by e-mail', action: 'Send a payment reminder' },
@@ -52,7 +54,7 @@ const INVOICE_TYPES = [
 	{ name: 'Final Construction Invoice (877)', value: '877' },
 ];
 
-const createOrCheck = ['create', 'check'];
+const createOrCheck = ['create', 'check', 'preview'];
 
 export const channelProperty = (displayOptions: INodeProperties['displayOptions']): INodeProperties => ({
 	displayName: 'Channel',
@@ -178,7 +180,7 @@ export const invoiceFields: INodeProperties[] = [
 		default: 'pdf',
 		displayOptions: show('invoice', ['download']),
 	},
-	binaryPropertyOut(show('invoice', ['download'])),
+	binaryPropertyOut(show('invoice', ['download', 'preview'])),
 
 	// getAll
 	...listProperties('invoice'),
@@ -563,6 +565,114 @@ export const productFields: INodeProperties[] = [
 		options: [
 			{ displayName: 'External ID', name: 'externalId', type: 'string', default: '' },
 			{ displayName: 'SKU', name: 'sku', type: 'string', default: '' },
+		],
+	},
+];
+
+// ---------------------------------------------------------------------------------------------
+// Recurring Invoice (docs/API.md „Wiederkehrende Rechnungen“)
+// ---------------------------------------------------------------------------------------------
+
+export const recurringOperations: INodeProperties = {
+	displayName: 'Operation',
+	name: 'operation',
+	type: 'options',
+	noDataExpression: true,
+	displayOptions: { show: { resource: ['recurring'] } },
+	options: [
+		{ name: 'Create', value: 'create', description: 'Create a schedule; number and dates are set on every run', action: 'Create a recurring invoice' },
+		{ name: 'End', value: 'end', description: 'End the schedule for good; invoices already created stay', action: 'End a recurring invoice' },
+		{ name: 'Get', value: 'get', action: 'Get a recurring invoice' },
+		{ name: 'Get Many', value: 'getAll', action: 'Get many recurring invoices' },
+		{ name: 'Pause', value: 'pause', description: 'No invoices until resumed', action: 'Pause a recurring invoice' },
+		{ name: 'Resume', value: 'resume', description: 'Continue a paused schedule; missed dates are skipped', action: 'Resume a recurring invoice' },
+		{ name: 'Run Now', value: 'run', description: 'Create the next invoice of the schedule right away', action: 'Run a recurring invoice now' },
+	],
+	default: 'create',
+};
+
+const recurringCreate = show('recurring', ['create']);
+
+export const recurringFields: INodeProperties[] = [
+	{
+		displayName: 'Recurring Invoice ID',
+		name: 'recurringId',
+		type: 'string',
+		required: true,
+		default: '',
+		displayOptions: show('recurring', ['get', 'pause', 'resume', 'end', 'run']),
+	},
+	{
+		displayName: 'Interval',
+		name: 'interval',
+		type: 'options',
+		options: [
+			{ name: 'Week', value: 'week' },
+			{ name: 'Month', value: 'month' },
+			{ name: 'Quarter', value: 'quarter' },
+			{ name: 'Year', value: 'year' },
+		],
+		default: 'month',
+		displayOptions: recurringCreate,
+	},
+	{ displayName: 'Every', name: 'intervalCount', type: 'number', typeOptions: { minValue: 1, maxValue: 12 }, default: 1, displayOptions: recurringCreate, description: 'E.g. 2 with interval Month = every two months.' },
+	{ displayName: 'Start Date', name: 'startDate', type: 'dateTime', required: true, default: '', displayOptions: recurringCreate, description: 'Date of the first invoice (today or later)' },
+	{
+		displayName: 'Service Period',
+		name: 'period',
+		type: 'options',
+		options: [
+			{ name: 'Current Period (in Advance)', value: 'current' },
+			{ name: 'Previous Period (in Arrears)', value: 'previous' },
+			{ name: 'None (Delivery Date = Invoice Date)', value: 'none' },
+		],
+		default: 'current',
+		displayOptions: recurringCreate,
+	},
+	{ displayName: 'Send Automatically', name: 'send', type: 'boolean', default: false, displayOptions: recurringCreate, description: 'Whether each invoice is sent right after it is created (live keys and a paid plan only)' },
+	{
+		displayName: 'Invoice Template JSON',
+		name: 'templateJson',
+		type: 'json',
+		required: true,
+		default: '{\n  "customer": "cus_…",\n  "lines": [{ "name": "Monthly retainer", "quantity": "1", "unit": "MON", "unitPrice": "500.00", "vatRate": "19" }]\n}',
+		displayOptions: recurringCreate,
+		description: 'Like the body of POST /v1/invoices, but without number, type, dates, period and references (the schedule sets them). Use "customer" (saved customer ID) or "buyer".',
+	},
+	{
+		displayName: 'Additional Fields',
+		name: 'recurringOptions',
+		type: 'collection',
+		placeholder: 'Add Field',
+		default: {},
+		displayOptions: recurringCreate,
+		options: [
+			{ displayName: 'Days Until Due', name: 'daysUntilDue', type: 'number', typeOptions: { minValue: 0 }, default: 14 },
+			{ displayName: 'End Date', name: 'endDate', type: 'dateTime', default: '', description: 'No invoices after this date' },
+			{ displayName: 'External ID', name: 'externalId', type: 'string', default: '', description: 'Your own reference, e.g. the contract number' },
+			{ displayName: 'Idempotency Key', name: 'idempotencyKey', type: 'string', default: '', description: 'Same key within 24 h returns the first schedule instead of creating a second one' },
+		],
+	},
+	...listProperties('recurring'),
+	{
+		displayName: 'Filters',
+		name: 'filters',
+		type: 'collection',
+		placeholder: 'Add Filter',
+		default: {},
+		displayOptions: show('recurring', ['getAll']),
+		options: [
+			{
+				displayName: 'Status',
+				name: 'status',
+				type: 'options',
+				options: [
+					{ name: 'Active', value: 'active' },
+					{ name: 'Paused', value: 'paused' },
+					{ name: 'Ended', value: 'ended' },
+				],
+				default: 'active',
+			},
 		],
 	},
 ];

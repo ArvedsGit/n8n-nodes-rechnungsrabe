@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- E-invoice: Preview (draft PDF marked VORSCHAU, nothing saved or counted).
+- New resource Recurring Invoice: create (schedule + invoice template), get, get many, pause, resume, end, run now.
+
 ## 0.2.0
 
 - Customer and Product resources (create, get, get many, delete).

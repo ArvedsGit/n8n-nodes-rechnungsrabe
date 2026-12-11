@@ -55,6 +55,10 @@ export async function apiRequest(
 		request.body = opts.body;
 		if (opts.binaryBody) {
 			request.headers = { ...request.headers, 'Content-Type': 'application/octet-stream' };
+		} else if (opts.file) {
+			// JSON request, file response (e.g. POST /invoices/preview)
+			request.body = JSON.stringify(opts.body);
+			request.headers = { ...request.headers, 'Content-Type': 'application/json' };
 		}
 	}
 	if (opts.file) {
