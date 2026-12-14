@@ -5,10 +5,28 @@ import type {
 	INodeTypeDescription,
 	IWebhookFunctions,
 	IWebhookResponseData,
+	JsonObject,
 } from 'n8n-workflow';
 import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import { apiRequest, verifySignature, WEBHOOK_EVENTS } from './GenericFunctions';
+
+/** Removes a webhook. Only "not found" (404, already gone) is ignored; every other error is thrown. */
+async function deleteWebhook(this: IHookFunctions, id: string): Promise<void> {
+	try {
+		await apiRequest.call(this, 'DELETE', `/webhooks/${encodeURIComponent(id)}`);
+	} catch (error) {
+		if (httpStatus(error) === 404) return;
+		// apiRequest already throws a NodeApiError; wrapping it again returns it unchanged
+		throw new NodeApiError(this.getNode(), error as JsonObject);
+	}
+}
+
+function httpStatus(error: unknown): number | undefined {
+	const e = error as { httpCode?: string | number | null; response?: { status?: number }; cause?: { response?: { status?: number } } };
+	const status = Number(e?.httpCode ?? e?.response?.status ?? e?.cause?.response?.status);
+	return Number.isFinite(status) ? status : undefined;
+}
 
 interface HookData {
 	webhookId?: string;
@@ -70,7 +88,8 @@ export class RechnungsrabeTrigger implements INodeType {
 				const hook = (list.data ?? []).find((w) => w.id === data.webhookId);
 				const same = hook && hook.url === url && JSON.stringify([...((hook.events as string[]) ?? [])].sort()) === JSON.stringify(events);
 				if (same && data.webhookSecret) return true;
-				if (hook) await apiRequest.call(this, 'DELETE', `/webhooks/${encodeURIComponent(data.webhookId)}`).catch(() => undefined);
+				// a failed removal must not go unnoticed: otherwise the old webhook keeps sending next to the new one
+				if (hook) await deleteWebhook.call(this, data.webhookId);
 				delete data.webhookId;
 				delete data.webhookSecret;
 				return false;
@@ -97,12 +116,7 @@ export class RechnungsrabeTrigger implements INodeType {
 			async delete(this: IHookFunctions): Promise<boolean> {
 				const data = this.getWorkflowStaticData('node') as HookData;
 				if (data.webhookId) {
-					try {
-						await apiRequest.call(this, 'DELETE', `/webhooks/${encodeURIComponent(data.webhookId)}`);
-					} catch (e) {
-						const status = Number((e as NodeApiError).httpCode);
-						if (status !== 404) return false;
-					}
+					await deleteWebhook.call(this, data.webhookId);
 				}
 				delete data.webhookId;
 				delete data.webhookSecret;

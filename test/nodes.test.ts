@@ -304,6 +304,29 @@ describe('Rechnungsrabe Trigger', () => {
 		expect(ctx.staticData).toEqual({});
 	});
 
+	it('removing a webhook ignores only 404; other errors are thrown, never swallowed', async () => {
+		const hook = { id: 'wh_1', url: 'https://n8n.example.org/webhook/abc/webhook', events: ['invoice.sent'] };
+		// delete(): already gone (404) is fine
+		let ctx = context({ events: ['invoice.sent'] }, () => httpError(404, { error: { code: 'NOT_FOUND', message: 'not found' } }), { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
+		expect(await hooks.delete.call(ctx as never)).toBe(true);
+		expect(ctx.staticData).toEqual({});
+		// delete(): 500 / 401 / network error is thrown and the stored id stays
+		for (const err of [httpError(500, { error: { code: 'INTERNAL', message: 'boom' } }), httpError(401, { error: { code: 'UNAUTHORIZED', message: 'bad key' } }), new Error('socket hang up')]) {
+			ctx = context({ events: ['invoice.sent'] }, () => err, { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
+			await expect(hooks.delete.call(ctx as never)).rejects.toThrow();
+			expect(ctx.staticData).toEqual({ webhookId: 'wh_1', webhookSecret: 's' });
+		}
+		// checkExists(): changed events → old webhook is removed; a failed removal is thrown, no second webhook
+		ctx = context({ events: ['received.created'] }, (c) => (c.method === 'GET' ? { data: [hook] } : httpError(503, { error: { code: 'UNAVAILABLE', message: 'later' } })), { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
+		await expect(hooks.checkExists.call(ctx as never)).rejects.toThrow();
+		expect(ctx.staticData).toEqual({ webhookId: 'wh_1', webhookSecret: 's' });
+		expect(ctx.calls.some((c) => c.method === 'POST')).toBe(false);
+		// checkExists(): 404 on removal → treated as gone, a new one may be created
+		ctx = context({ events: ['received.created'] }, (c) => (c.method === 'GET' ? { data: [hook] } : httpError(404, { error: { code: 'NOT_FOUND', message: 'not found' } })), { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
+		expect(await hooks.checkExists.call(ctx as never)).toBe(false);
+		expect(ctx.staticData).toEqual({});
+	});
+
 	it('only signed events start the workflow', async () => {
 		const secret = 'whsec_1';
 		const event = { id: 'evt_1', object: 'event', type: 'received.created', createdAt: '2027-01-15T10:00:00Z', data: { id: 'r1', number: 'ER-7' } };

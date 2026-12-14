@@ -282,8 +282,10 @@ function fieldModeProperties(): INodeProperties[] {
 						{
 							displayName: 'VAT Rate (%)',
 							name: 'vatRate',
-							type: 'number',
-							default: 19
+							type: 'string',
+							default: '',
+							placeholder: '19',
+							description: 'Required (e.g. 19 or 7). With 0 % also set the VAT category. Can be left empty only when the line uses a saved product.'
 						},
 					],
 				},
@@ -551,7 +553,7 @@ export const productFields: INodeProperties[] = [
 			{ displayName: 'SKU', name: 'sku', type: 'string', default: '', description: 'Your product number, unique' },
 			{ displayName: 'Unit', name: 'unit', type: 'string', default: '', description: 'UN/ECE code (C62, HUR …) or a word like "Stunde"' },
 			{ displayName: 'Unit Price (Net)', name: 'unitPrice', type: 'string', default: '', placeholder: '120.00' },
-			{ displayName: 'VAT Rate (%)', name: 'vatRate', type: 'string', default: '19' },
+			{ displayName: 'VAT Rate (%)', name: 'vatRate', type: 'string', default: '', placeholder: '19', required: true, description: 'For example 19 or 7. With 0 % also set the VAT category.' },
 		],
 	},
 	...listProperties('product'),
