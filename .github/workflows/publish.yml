@@ -54,4 +54,5 @@ jobs:
         with:
           name: npm-package
           path: pkg
-      - run: npm publish pkg/*.tgz --provenance --access public --ignore-scripts
+      # "./" matters: without it npm reads "pkg/<file>.tgz" as a GitHub shorthand (owner/repo) and fails
+      - run: npm publish ./pkg/*.tgz --provenance --access public --ignore-scripts
