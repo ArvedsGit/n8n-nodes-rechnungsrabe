@@ -24,6 +24,10 @@ export interface RequestOptions {
 	binaryBody?: boolean;
 	/** true = return the raw response (Buffer + headers), e.g. for PDF/XML downloads */
 	file?: boolean;
+	/** true = return { body, headers } of a JSON answer (e.g. to read "Idempotent-Replayed") */
+	withHeaders?: boolean;
+	/** API error codes answered as { apiError: code } instead of an error (e.g. ALREADY_SENT handled by the caller) */
+	passCodes?: string[];
 	itemIndex?: number;
 }
 
@@ -74,8 +78,13 @@ export async function apiRequest(
 		request.encoding = 'arraybuffer';
 		request.returnFullResponse = true;
 	}
+	if (opts.withHeaders) request.returnFullResponse = true;
 	try {
 		const res = await this.helpers.httpRequestWithAuthentication.call(this, CREDENTIALS, request);
+		if (opts.withHeaders && !opts.file) {
+			const full = res as { body: unknown; headers?: Record<string, string> };
+			return { body: full.body, headers: full.headers ?? {} };
+		}
 		if (opts.file) {
 			const full = res as { body: ArrayBuffer | Buffer; headers: Record<string, string> };
 			return { body: Buffer.from(full.body as ArrayBuffer), headers: full.headers } as FileResponse;
@@ -85,7 +94,10 @@ export async function apiRequest(
 		}
 		return res;
 	} catch (error) {
-		throw toNodeApiError(this, error, opts.itemIndex);
+		const converted = toNodeApiError(this, error, opts.itemIndex);
+		const code = apiErrorCode(converted);
+		if (code !== undefined && opts.passCodes?.includes(code)) return { apiError: code };
+		throw converted;
 	}
 }
 
@@ -128,22 +140,56 @@ function toNodeApiError(ctx: Ctx, error: unknown, itemIndex?: number): NodeApiEr
 	};
 	const data = e?.response?.data ?? e?.response?.body ?? e?.cause?.response?.data ?? e?.context?.data;
 	const { message, description } = describeProblem(data);
+	// the API's error code (e.g. ALREADY_SENT), for callers that handle one code themselves
+	const code = typeof (data as { code?: unknown } | null | undefined)?.code === 'string' ? (data as { code: string }).code : undefined;
 	// httpRequestWithAuthentication already throws a NodeApiError, and wrapping it again
 	// returns that same object unchanged: put our readable text on it directly.
 	if (error instanceof NodeApiError) {
 		if (message) error.message = message;
 		if (description) error.description = description;
 		if (itemIndex !== undefined) error.context = { ...error.context, itemIndex };
-		return error;
+		return Object.assign(error, { apiCode: code });
 	}
-	return new NodeApiError(ctx.getNode(), error as JsonObject, {
+	return Object.assign(new NodeApiError(ctx.getNode(), error as JsonObject, {
 		...(message ? { message } : {}),
 		...(description ? { description } : {}),
+		...(itemIndex !== undefined ? { itemIndex } : {}),
+	}), { apiCode: code });
+}
+
+/** The API error code of an error thrown by apiRequest (e.g. "ALREADY_SENT"), or undefined. */
+export function apiErrorCode(error: unknown): string | undefined {
+	const c = (error as { apiCode?: unknown } | null | undefined)?.apiCode;
+	return typeof c === 'string' ? c : undefined;
+}
+
+/**
+ * The items of a list answer ({ data: [...], hasMore }). A missing or broken list is an error, never an empty list:
+ * a second page with only {"hasMore": true} ended the search with half the customers as success (Codex-Runde-2 4-F18).
+ * Every list of the API states "hasMore" as true/false: a page without it is broken too – a missing "hasMore" read as
+ * "last page" passed half the list on as success (Codex-Runde-4 4-F07).
+ */
+export function listPage(ctx: Ctx, res: unknown, itemIndex?: number): IDataObject[] {
+	const r = res as { data?: unknown; hasMore?: unknown } | null | undefined;
+	const items = r?.data;
+	const broken = !Array.isArray(items) || items.some((x) => typeof x !== 'object' || x === null || Array.isArray(x))
+		|| typeof r?.hasMore !== 'boolean'
+		|| (r?.hasMore === true && items.length === 0);
+	if (broken) {
+		throw incompleteList(ctx, 'The answer has no valid "data" list or no "hasMore" true/false (or "hasMore" without further items). No partial result is passed on.', itemIndex);
+	}
+	return items as IDataObject[];
+}
+
+function incompleteList(ctx: Ctx, description: string, itemIndex?: number): NodeApiError {
+	return new NodeApiError(ctx.getNode(), { message: 'invalid list response' } as JsonObject, {
+		message: 'The Rechnungsrabe API returned an incomplete list. Please run the step again.',
+		description,
 		...(itemIndex !== undefined ? { itemIndex } : {}),
 	});
 }
 
-/** All pages of GET /invoices or /received (cursor "before" = createdAt of the last item). */
+/** All pages of GET /invoices or /received (cursor "before" = createdAt, "beforeId" = id of the last item). */
 export async function apiRequestAll(
 	this: IExecuteFunctions,
 	path: string,
@@ -153,18 +199,30 @@ export async function apiRequestAll(
 ): Promise<IDataObject[]> {
 	const out: IDataObject[] = [];
 	let before: string | undefined;
+	let beforeId: string | undefined;
 	for (;;) {
 		const pageSize = limit === undefined ? 100 : Math.min(100, limit - out.length);
 		const res = (await apiRequest.call(this, 'GET', path, {
-			qs: { ...qs, limit: pageSize, ...(before ? { before } : {}) },
+			qs: { ...qs, limit: pageSize, ...(before ? { before } : {}), ...(before && beforeId ? { beforeId } : {}) },
 			itemIndex,
-		})) as { data?: IDataObject[]; hasMore?: boolean };
-		const page = res.data ?? [];
+		})) as { data?: unknown; hasMore?: unknown };
+		const page = listPage(this, res, itemIndex);
 		out.push(...page);
 		if (!res.hasMore || page.length === 0 || (limit !== undefined && out.length >= limit)) break;
+		// more pages follow: the cursor of the last item must be complete and move on – without a timestamp the loop
+		// stopped and passed half the list on as success (Gegenprüfung 2/43); the same cursor again never ends
 		const last = page[page.length - 1];
-		before = (last.createdAt ?? last.receivedAt) as string | undefined;
-		if (!before) break;
+		const nextBefore = last.createdAt ?? last.receivedAt;
+		// the id breaks ties of equal timestamps at a page border
+		const nextId = last.id;
+		if (typeof nextBefore !== 'string' || nextBefore === '' || typeof nextId !== 'string' || nextId === '') {
+			throw incompleteList(this, 'The last item of a page has no timestamp or id to continue from. No partial result is passed on.', itemIndex);
+		}
+		if (nextBefore === before && nextId === beforeId) {
+			throw incompleteList(this, 'The next page starts where the last one started. No partial result is passed on.', itemIndex);
+		}
+		before = nextBefore;
+		beforeId = nextId;
 	}
 	return limit === undefined ? out : out.slice(0, limit);
 }
@@ -191,10 +249,37 @@ export function todayBerlin(now = new Date()): string {
 	return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Berlin' }).format(now);
 }
 
-/** "2027-01-15T00:00:00.000+01:00" (n8n date picker) → "2027-01-15"; plain dates stay. */
+/** ISO timestamp with a zone ("…T22:30:00Z", "…T00:00:00.000+01:00"): date, hour, minute, second, zone. */
+const INSTANT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)$/i;
+
+/** Is "YYYY-MM-DD" a day of the calendar (no 31 April, no 29 February outside leap years)? */
+function realDay(d: string): boolean {
+	const y = Number(d.slice(0, 4)), mo = Number(d.slice(5, 7)), dd = Number(d.slice(8, 10));
+	const x = new Date(Date.UTC(y, mo - 1, dd));
+	return x.getUTCFullYear() === y && x.getUTCMonth() === mo - 1 && x.getUTCDate() === dd;
+}
+
+/**
+ * Calendar day for the API. Plain dates stay. A point in time with a zone (from an earlier step, e.g. Stripe
+ * "2026-03-31T22:30:00Z") is the day in Germany ("2026-04-01") – its date prefix was the UTC day (Codex-Runde-4 4-F10).
+ * Local midnight with an offset ("2027-01-15T00:00:00.000+01:00", n8n date picker in any workflow time zone) is the
+ * picked calendar day and keeps it. Text without a zone keeps its date; anything else goes to the API unchanged.
+ */
 export function day(v: unknown): string | undefined {
 	if (v === undefined || v === null || v === '') return undefined;
+	if (v instanceof Date) return Number.isNaN(v.getTime()) ? String(v) : todayBerlin(v);
 	const s = String(v).trim();
+	const t = INSTANT.exec(s);
+	if (t) {
+		const [, date, hh, mm, ss, zone] = t;
+		// an impossible calendar day ("2026-04-31") goes to the API as typed and is refused there as a field error;
+		// Date.parse rolled it over to 1 May (Gegenprüfung 4/G13)
+		if (!realDay(date)) return s;
+		if (hh === '00' && mm === '00' && (ss === undefined || ss === '00')) return date;
+		const z = zone.toUpperCase() === 'Z' ? 'Z' : `${zone.slice(0, 3)}:${zone.length > 3 ? zone.slice(-2) : '00'}`;
+		const ms = Date.parse(`${date}T${hh}:${mm}:${ss ?? '00'}${z}`);
+		return Number.isNaN(ms) ? s : todayBerlin(new Date(ms));
+	}
 	const m = /^(\d{4}-\d{2}-\d{2})/.exec(s);
 	return m ? m[1] : s;
 }
@@ -344,7 +429,29 @@ export function productBody(name: string, a: IDataObject): IDataObject {
 		unitPrice: amount(a.unitPrice),
 		unit: str('unit'),
 		vatRate: amount(a.vatRate),
+		// 0 % needs its category (Codex-Test 11-F04)
+		vatCategory: str('vatCategory'),
+		vatExemptionReason: str('vatExemptionReason'),
 		description: str('description'),
 		externalId: str('externalId'),
 	} as IDataObject);
+}
+
+/**
+ * Idempotency-Key of a payment from its reference: a reference with spaces or umlauts is no valid header, it becomes
+ * "ref-" + a stable hash, so the same reference still records the payment once (Codex-Test 11-F03).
+ */
+export function paymentKey(reference: string): string | undefined {
+	const r = reference.trim();
+	if (!r) return undefined;
+	if (/^[\x21-\x7e]{1,200}$/.test(r)) return r;
+	const fnv = (seed: number) => {
+		let h = seed >>> 0;
+		for (let i = 0; i < r.length; i++) {
+			h ^= r.charCodeAt(i);
+			h = Math.imul(h, 0x01000193) >>> 0;
+		}
+		return h.toString(16).padStart(8, '0');
+	};
+	return `ref-${fnv(0x811c9dc5)}${fnv(0x01000193)}-${r.length}`;
 }

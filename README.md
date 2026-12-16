@@ -4,6 +4,10 @@ n8n community nodes for [Rechnungsrabe](https://rechnungsrabe.de): create, valid
 e-invoices (ZUGFeRD / Factur-X, XRechnung 3.0, Peppol) – compliant with EN 16931 and the German e-invoicing
 mandate (B2B from 2027).
 
+Rechnungsrabe is also a **HubSpot app**: it turns HubSpot invoices into ZUGFeRD and XRechnung, validates every
+invoice with the official KoSIT validator and sends it by e-mail or Peppol, right from HubSpot. See
+[rechnungsrabe.de](https://rechnungsrabe.de).
+
 ## Nodes
 
 **Rechnungsrabe** (action node)

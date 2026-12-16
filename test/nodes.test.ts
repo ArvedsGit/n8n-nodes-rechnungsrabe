@@ -10,7 +10,7 @@ import { NodeApiError } from 'n8n-workflow';
 
 import { Rechnungsrabe } from '../nodes/Rechnungsrabe/Rechnungsrabe.node';
 import { RechnungsrabeTrigger } from '../nodes/Rechnungsrabe/RechnungsrabeTrigger.node';
-import { amount, checkedBaseUrl, describeProblem, invoiceFromFields, verifySignature } from '../nodes/Rechnungsrabe/GenericFunctions';
+import { amount, checkedBaseUrl, day, describeProblem, invoiceFromFields, verifySignature } from '../nodes/Rechnungsrabe/GenericFunctions';
 
 interface Call {
 	method: string;
@@ -49,6 +49,11 @@ function context(params: IDataObject, answer: Answer, opts: { binary?: Record<st
 				calls.push(c);
 				const res = answer(c);
 				if (res instanceof Error) throw res;
+				// returnFullResponse on a JSON request: { body, headers } like n8n (headers from the answer's __headers)
+				if (req.returnFullResponse && req.json) {
+					const { __headers, ...body } = (res ?? {}) as IDataObject & { __headers?: Record<string, string> };
+					return { body, headers: __headers ?? {}, statusCode: 200 };
+				}
 				return res;
 			},
 			assertBinaryData: (_i: number, prop: string) => {
@@ -69,6 +74,38 @@ function httpError(status: number, data: unknown) {
 const invoice = (o: IDataObject = {}) => ({ id: 'inv_1', object: 'invoice', status: 'created', number: 'RE-1', format: 'zugferd', ...o });
 
 describe('helpers', () => {
+	it('Codex-Runde-4 4-F10: a point in time from an earlier step is the day in Germany, a plain date stays', () => {
+		for (const [input, want] of [
+			['2026-03-31T22:30:00Z', '2026-04-01'], // summer time: 00:30 in Berlin
+			['2026-12-31T23:30:00.000Z', '2027-01-01'], // winter time, year end
+			['2026-12-31T23:00:00Z', '2027-01-01'], // exactly Berlin midnight
+			['2026-03-31T21:59:59Z', '2026-03-31'],
+			['2026-10-25T00:30:00+02:00', '2026-10-25'], // DST end day
+			['2027-01-01T06:30:00+0900', '2026-12-31'], // offset without colon
+			['2027-01-15T00:00:00.000+01:00', '2027-01-15'], // n8n date picker: picked calendar day
+			['2027-01-15T00:00:00+09:00', '2027-01-15'],
+			['2027-01-15', '2027-01-15'], // plain date
+			['2027-01-15T22:30:00', '2027-01-15'], // no zone: its own date
+		] as const) {
+			expect(day(input), input).toBe(want);
+			if (input.endsWith('Z')) expect(day(new Date(input)), input).toBe(want);
+		}
+		expect(day('')).toBeUndefined();
+	});
+
+	it('Gegenprüfung 4/G13: an impossible calendar day is never rolled over to the next month', () => {
+		for (const [input, want] of [
+			['2026-04-31T12:00:00Z', '2026-04-31T12:00:00Z'], // no 31 April: unchanged, the API refuses it
+			['2026-04-31T22:30:00+02:00', '2026-04-31T22:30:00+02:00'],
+			['2026-02-30T10:00:00+01:00', '2026-02-30T10:00:00+01:00'],
+			['2027-02-29T12:00:00Z', '2027-02-29T12:00:00Z'], // no leap year
+			['2028-02-29T12:00:00Z', '2028-02-29'], // leap year
+			['2028-02-29T23:30:00Z', '2028-03-01'], // a real day, 00:30 in Berlin on 1 March
+		] as const) {
+			expect(day(input), input).toBe(want);
+		}
+	});
+
 	it('amounts are sent as text without float noise', () => {
 		expect(amount(19.99)).toBe('19.99');
 		expect(amount(0.1 + 0.2)).toBe('0.3');
@@ -161,6 +198,41 @@ describe('Rechnungsrabe node', () => {
 		expect(items[0].binary?.pdf).toMatchObject({ fileName: 'RE-1.pdf', mimeType: 'application/pdf' });
 	});
 
+	it('Codex-Runde-4 4-F08: a re-run after a lost answer returns the confirmed state, never ALREADY_SENT or a second send', async () => {
+		const params = {
+			resource: 'invoice', operation: 'create', inputMode: 'json', invoiceJson: '{"number":"RE-1","buyer":{"name":"K"},"lines":[]}',
+			idempotencyKey: 'order-1', sendAfterCreate: true, sendChannel: 'auto', sendTo: '', downloadFiles: 'none',
+		};
+		const run = async (state: IDataObject | null, sendAnswer: unknown, replayed = true) => {
+			const ctx = context(params, (c) => {
+				if (c.method === 'POST' && c.url.endsWith('/invoices')) return { ...invoice(), ...(replayed ? { __headers: { 'Idempotent-Replayed': 'true' } } : {}) };
+				if (c.method === 'GET' && c.url.endsWith('/invoices/inv_1') && state) return invoice(state);
+				if (c.method === 'POST' && c.url.endsWith('/invoices/inv_1/send')) return sendAnswer;
+				throw new Error(`unexpected ${c.method} ${c.url}`);
+			});
+			const out = await node.execute.call(ctx as never).catch((e) => e);
+			return { out, calls: ctx.calls.map((c) => `${c.method} ${c.url.replace('https://api.example.test/v1', '')}`) };
+		};
+		// sent by the first run: read, not sent again
+		let r = await run({ status: 'sent', channel: 'email' }, new Error('must not send'));
+		expect(r.out[0][0].json.status).toBe('sent');
+		expect(r.calls).toEqual(['POST /invoices', 'GET /invoices/inv_1']);
+		// still sending: the open state
+		r = await run({ status: 'sending' }, new Error('must not send'));
+		expect(r.out[0][0].json.status).toBe('sending');
+		// really not sent: sent now
+		r = await run({ status: 'created' }, invoice({ status: 'sent' }));
+		expect(r.out[0][0].json.status).toBe('sent');
+		expect(r.calls).toEqual(['POST /invoices', 'GET /invoices/inv_1', 'POST /invoices/inv_1/send']);
+		// sent in between (race): ALREADY_SENT → current state
+		r = await run({ status: 'sent' }, httpError(409, { code: 'ALREADY_SENT', detail: 'Already sent.' }), false);
+		expect(r.out[0][0].json.status).toBe('sent');
+		expect(r.calls).toEqual(['POST /invoices', 'POST /invoices/inv_1/send', 'GET /invoices/inv_1']);
+		// another send error stays an error
+		r = await run(null, httpError(422, { code: 'RECIPIENT_INVALID', detail: 'Bad address.' }), false);
+		expect(r.out).toBeInstanceOf(NodeApiError);
+	});
+
 	it('test key: files come inline, no extra download, base64 removed from JSON', async () => {
 		const ctx = context(
 			{ resource: 'invoice', operation: 'create', inputMode: 'json', invoiceJson: { number: 'X' }, downloadFiles: 'both' },
@@ -223,12 +295,81 @@ describe('Rechnungsrabe node', () => {
 		const [items] = await node.execute.call(ctx as never);
 		expect(items).toHaveLength(102);
 		expect(ctx.calls[1].qs?.before).toBe(page(100, 0)[99].receivedAt);
+		expect(ctx.calls[1].qs?.beforeId).toBe('r99');
+		expect(ctx.calls[0].qs?.beforeId).toBeUndefined();
+	});
+
+	it('Codex-Runde-2 4-F18: a missing or broken list is an error, never a short result; a regular empty list is fine', async () => {
+		const page1 = { data: [{ id: 'cus_1', createdAt: '2027-01-02T00:00:00Z' }], hasMore: true };
+		const broken: unknown[] = [{ hasMore: true }, { data: null, hasMore: false }, { data: 'x', hasMore: false }, { data: [1], hasMore: false }, { data: [], hasMore: true }, { data: [{ id: 'c' }], hasMore: 'yes' }, undefined];
+		for (const second of broken) {
+			const ctx = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, (c) => (c.qs?.before ? second : page1));
+			const err = await node.execute.call(ctx as never).catch((e) => e);
+			expect(err, JSON.stringify(second)).toBeInstanceOf(NodeApiError);
+			expect(err.message).toContain('incomplete list');
+		}
+		// first page broken as well
+		const first = context({ resource: 'product', operation: 'getAll', returnAll: true, filters: {} }, () => ({ hasMore: false }));
+		expect(await node.execute.call(first as never).catch((e) => e)).toBeInstanceOf(NodeApiError);
+		// a real empty list and a regular last page
+		let ctx = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, () => ({ data: [], hasMore: false }));
+		expect((await node.execute.call(ctx as never))[0]).toHaveLength(0);
+		ctx = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, (c) => (c.qs?.before ? { data: [{ id: 'cus_2', createdAt: '2027-01-01T00:00:00Z' }], hasMore: false } : page1));
+		expect((await node.execute.call(ctx as never))[0].map((i) => i.json.id)).toEqual(['cus_1', 'cus_2']);
+	});
+
+	it('Codex-Runde-4 4-F07: a page without "hasMore" (or with a non-boolean) is an error, never the last page', async () => {
+		const page1 = { data: [{ id: 'a', createdAt: '2027-01-03T00:00:00Z' }], hasMore: true };
+		const third = { data: [{ id: 'c', createdAt: '2027-01-01T00:00:00Z' }], hasMore: false };
+		for (const second of [
+			{ data: [{ id: 'b', createdAt: '2027-01-02T00:00:00Z' }] },
+			{ data: [{ id: 'b', createdAt: '2027-01-02T00:00:00Z' }], hasMore: null },
+			{ data: [{ id: 'b', createdAt: '2027-01-02T00:00:00Z' }], hasMore: 0 },
+			{ data: [{ id: 'b', createdAt: '2027-01-02T00:00:00Z' }], hasMore: 'false' },
+		]) {
+			const ctx = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, (c) => (c.qs?.beforeId === 'b' ? third : c.qs?.before ? second : page1));
+			const err = await node.execute.call(ctx as never).catch((e) => e);
+			expect(err, JSON.stringify(second)).toBeInstanceOf(NodeApiError);
+			expect(err.message).toContain('incomplete list');
+		}
+		// first page without "hasMore", and the webhook list of the trigger: also broken
+		const first = context({ resource: 'invoice', operation: 'getAll', returnAll: true, filters: {} }, () => ({ data: [] }));
+		expect(await node.execute.call(first as never).catch((e) => e)).toBeInstanceOf(NodeApiError);
+		// controls: correctly set "hasMore" walks all pages; a regular empty last page ends the list
+		let ctx = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, (c) => (c.qs?.beforeId === 'b' ? third : c.qs?.before ? { data: [{ id: 'b', createdAt: '2027-01-02T00:00:00Z' }], hasMore: true } : page1));
+		expect((await node.execute.call(ctx as never))[0].map((i) => i.json.id)).toEqual(['a', 'b', 'c']);
+		ctx = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, (c) => (c.qs?.before ? { data: [], hasMore: false } : page1));
+		expect((await node.execute.call(ctx as never))[0].map((i) => i.json.id)).toEqual(['a']);
+	});
+
+	it('Gegenprüfung 2/43: "hasMore" without a complete, moving cursor is an error, never a partial list', async () => {
+		// last item of a page with more to come: no timestamp, wrong types, no id
+		const lastItems: unknown[] = [{ id: 'A' }, { id: 'A', createdAt: '' }, { id: 'A', createdAt: 5 }, { id: 'A', createdAt: null }, { createdAt: '2027-01-02T00:00:00Z' }, { id: 7, createdAt: '2027-01-02T00:00:00Z' }];
+		for (const last of lastItems) {
+			for (const [resource, filters] of [['customer', { filters: {} }], ['received', { since: '' }]] as const) {
+				const ctx = context({ resource, operation: 'getAll', returnAll: true, ...filters }, (c) => (c.qs?.before ? { data: [], hasMore: false } : { data: [last], hasMore: true }));
+				const err = await node.execute.call(ctx as never).catch((e) => e);
+				expect(err, `${resource} ${JSON.stringify(last)}`).toBeInstanceOf(NodeApiError);
+				expect(err.message).toContain('incomplete list');
+			}
+		}
+		// the same cursor again (server ignores "before"): stops instead of looping or repeating items
+		const same = { data: [{ id: 'A', createdAt: '2027-01-02T00:00:00Z' }], hasMore: true };
+		const loop = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, () => same);
+		const err = await node.execute.call(loop as never).catch((e) => e);
+		expect(err).toBeInstanceOf(NodeApiError);
+		expect(loop.calls.length).toBe(2);
+		// a regular cursor still pages, also with equal timestamps (the id moves on)
+		const ok = context({ resource: 'customer', operation: 'getAll', returnAll: true, filters: {} }, (c) =>
+			c.qs?.beforeId === 'A' ? { data: [{ id: 'B', createdAt: '2027-01-02T00:00:00Z' }], hasMore: false } : same,
+		);
+		expect((await node.execute.call(ok as never))[0].map((i) => i.json.id)).toEqual(['A', 'B']);
 	});
 
 	it('lookups call the matching endpoint', async () => {
-		const ctx = context({ resource: 'lookup', operation: 'peppol', peppolBy: 'leitwegId', peppolValue: '991-12345-67' }, () => ({ reachable: true }));
+		const ctx = context({ resource: 'lookup', operation: 'peppol', peppolBy: 'leitwegId', peppolValue: '991-12345-73' }, () => ({ reachable: true }));
 		await node.execute.call(ctx as never);
-		expect(ctx.calls[0]).toMatchObject({ method: 'POST', url: 'https://api.example.test/v1/peppol/lookup', body: { leitwegId: '991-12345-67' } });
+		expect(ctx.calls[0]).toMatchObject({ method: 'POST', url: 'https://api.example.test/v1/peppol/lookup', body: { leitwegId: '991-12345-73' } });
 	});
 	it('saved customer, payment with idempotency, cancel and reminder', async () => {
 		let ctx = context({ resource: 'customer', operation: 'create', name: 'K AG', additionalFields: { number: 'K-1', city: 'Berlin' } }, () => ({ id: 'cus_1' }));
@@ -290,7 +431,7 @@ describe('Rechnungsrabe Trigger', () => {
 	it('registers a webhook for the chosen events and keeps id + secret; removes it again', async () => {
 		const ctx = context({ events: ['received.created', 'invoice.sent'] }, (c) => {
 			if (c.method === 'POST') return { id: 'wh_1', url: 'https://n8n.example.org/webhook/abc/webhook', events: ['received.created', 'invoice.sent'], secret: 'whsec_1' };
-			if (c.method === 'GET') return { data: [{ id: 'wh_1', url: 'https://n8n.example.org/webhook/abc/webhook', events: ['invoice.sent', 'received.created'] }] };
+			if (c.method === 'GET') return { data: [{ id: 'wh_1', url: 'https://n8n.example.org/webhook/abc/webhook', events: ['invoice.sent', 'received.created'] }], hasMore: false };
 			if (c.method === 'DELETE') return { deleted: true };
 			return undefined;
 		});
@@ -302,6 +443,14 @@ describe('Rechnungsrabe Trigger', () => {
 		expect(await hooks.delete.call(ctx as never)).toBe(true);
 		expect(ctx.calls.at(-1)).toMatchObject({ method: 'DELETE', url: 'https://api.example.test/v1/webhooks/wh_1' });
 		expect(ctx.staticData).toEqual({});
+	});
+
+	it('Codex-Runde-2 4-F18: a broken webhook list stops the check instead of creating a second webhook', async () => {
+		for (const list of [{}, { data: null }, { data: 'x' }]) {
+			const ctx = context({ events: ['invoice.sent'] }, () => list, { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
+			await expect(hooks.checkExists.call(ctx as never)).rejects.toThrow(/incomplete list/);
+			expect(ctx.staticData).toEqual({ webhookId: 'wh_1', webhookSecret: 's' });
+		}
 	});
 
 	it('removing a webhook ignores only 404; other errors are thrown, never swallowed', async () => {
@@ -317,12 +466,12 @@ describe('Rechnungsrabe Trigger', () => {
 			expect(ctx.staticData).toEqual({ webhookId: 'wh_1', webhookSecret: 's' });
 		}
 		// checkExists(): changed events → old webhook is removed; a failed removal is thrown, no second webhook
-		ctx = context({ events: ['received.created'] }, (c) => (c.method === 'GET' ? { data: [hook] } : httpError(503, { error: { code: 'UNAVAILABLE', message: 'later' } })), { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
+		ctx = context({ events: ['received.created'] }, (c) => (c.method === 'GET' ? { data: [hook], hasMore: false } : httpError(503, { error: { code: 'UNAVAILABLE', message: 'later' } })), { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
 		await expect(hooks.checkExists.call(ctx as never)).rejects.toThrow();
 		expect(ctx.staticData).toEqual({ webhookId: 'wh_1', webhookSecret: 's' });
 		expect(ctx.calls.some((c) => c.method === 'POST')).toBe(false);
 		// checkExists(): 404 on removal → treated as gone, a new one may be created
-		ctx = context({ events: ['received.created'] }, (c) => (c.method === 'GET' ? { data: [hook] } : httpError(404, { error: { code: 'NOT_FOUND', message: 'not found' } })), { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
+		ctx = context({ events: ['received.created'] }, (c) => (c.method === 'GET' ? { data: [hook], hasMore: false } : httpError(404, { error: { code: 'NOT_FOUND', message: 'not found' } })), { staticData: { webhookId: 'wh_1', webhookSecret: 's' } });
 		expect(await hooks.checkExists.call(ctx as never)).toBe(false);
 		expect(ctx.staticData).toEqual({});
 	});
@@ -388,5 +537,29 @@ describe('Base URL', () => {
 		expect(checkedBaseUrl('https://example.supabase.co/functions/v1/api/v1/')).toBe('https://example.supabase.co/functions/v1/api/v1');
 		expect(() => checkedBaseUrl('http://api.rechnungsrabe.de/v1')).toThrow(/https/);
 		expect(() => checkedBaseUrl('ftp://x')).toThrow(/https/);
+	});
+});
+
+describe('Codex-Test 11', () => {
+	const node = new Rechnungsrabe();
+	it('F03: a reference with spaces becomes a stable header-safe Idempotency-Key', async () => {
+		const keys: string[] = [];
+		for (const ref of ['Teilzahlung 1', 'Teilzahlung 1', 'Teilzahlung 2']) {
+			const ctx = context({ resource: 'invoice', operation: 'recordPayment', invoiceId: 'inv_1', paymentAmount: '10.00', paymentReference: ref }, () => ({ id: 'pay_1' }));
+			await node.execute.call(ctx as never);
+			expect((ctx.calls[0].body as IDataObject).reference).toBe(ref);
+			keys.push(String(ctx.calls[0].headers?.['Idempotency-Key']));
+		}
+		expect(keys[0]).toMatch(/^[\x21-\x7e]{1,200}$/);
+		expect(keys[1]).toBe(keys[0]);
+		expect(keys[2]).not.toBe(keys[0]);
+	});
+	it('F04: create product sends the VAT category and exemption reason', async () => {
+		const ctx = context(
+			{ resource: 'product', operation: 'create', name: 'Kurs', additionalFields: { vatRate: '0', vatCategory: 'E', vatExemptionReason: 'Steuerfrei nach § 4 Nr. 21 UStG' } },
+			() => ({ id: 'prod_1' }),
+		);
+		await node.execute.call(ctx as never);
+		expect(ctx.calls[0].body).toMatchObject({ name: 'Kurs', vatRate: '0', vatCategory: 'E', vatExemptionReason: 'Steuerfrei nach § 4 Nr. 21 UStG' });
 	});
 });

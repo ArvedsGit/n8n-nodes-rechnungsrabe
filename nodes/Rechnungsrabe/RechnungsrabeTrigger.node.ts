@@ -9,7 +9,7 @@ import type {
 } from 'n8n-workflow';
 import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
-import { apiRequest, verifySignature, WEBHOOK_EVENTS } from './GenericFunctions';
+import { apiRequest, listPage, verifySignature, WEBHOOK_EVENTS } from './GenericFunctions';
 
 /** Removes a webhook. Only "not found" (404, already gone) is ignored; every other error is thrown. */
 async function deleteWebhook(this: IHookFunctions, id: string): Promise<void> {
@@ -84,8 +84,8 @@ export class RechnungsrabeTrigger implements INodeType {
 				if (!data.webhookId) return false;
 				const url = this.getNodeWebhookUrl('default');
 				const events = [...(this.getNodeParameter('events') as string[])].sort();
-				const list = (await apiRequest.call(this, 'GET', '/webhooks')) as { data?: IDataObject[] };
-				const hook = (list.data ?? []).find((w) => w.id === data.webhookId);
+				// a broken list is an error: as "empty" the webhook was created a second time (Codex-Runde-2 4-F18)
+				const hook = listPage(this, await apiRequest.call(this, 'GET', '/webhooks')).find((w) => w.id === data.webhookId);
 				const same = hook && hook.url === url && JSON.stringify([...((hook.events as string[]) ?? [])].sort()) === JSON.stringify(events);
 				if (same && data.webhookSecret) return true;
 				// a failed removal must not go unnoticed: otherwise the old webhook keeps sending next to the new one

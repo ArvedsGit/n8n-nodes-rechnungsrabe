@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.4
+
+- README and package description: Rechnungsrabe is also a HubSpot app.
+
+- "Get many": a page that says more items follow but whose last item has no timestamp or id, or that repeats the previous cursor, now stops with "incomplete list" instead of returning part of the list as success.
+- Dates: a point in time with a time zone from an earlier step (e.g. `2026-03-31T22:30:00Z`) is sent as the day in Germany (`2026-04-01`), not as its UTC date.
+- Create + send: when the API returns the stored answer of an earlier run (same Idempotency-Key), the node reads the invoice's current state and sends only if it is still "created"; "already sent" returns the invoice instead of failing the step.
+- "Get many" and the trigger: a list answer without "hasMore" true/false is now an "incomplete list" error instead of being taken as the last page.
+
 ## 0.3.3
 
 - Same content as 0.3.2, which was tagged but never reached npm (publish workflow fix).

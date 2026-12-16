@@ -166,7 +166,7 @@ export const invoiceFields: INodeProperties[] = [
 		type: 'string',
 		default: '',
 		displayOptions: show('invoice', ['send']),
-		description: 'E-mail address (empty = buyer e-mail of the invoice). For channel Peppol: Peppol ID like 0204:991-12345-67 (empty = from Leitweg-ID or VAT ID).',
+		description: 'E-mail address (empty = buyer e-mail of the invoice). For channel Peppol: Peppol ID like 0204:991-12345-73 (empty = from Leitweg-ID or VAT ID).',
 	},
 	{
 		displayName: 'File',
@@ -207,7 +207,7 @@ function fieldModeProperties(): INodeProperties[] {
 		{ displayName: 'Due Date', name: 'dueDate', type: 'dateTime', default: '', displayOptions: d, description: 'Empty = from the payment terms in your settings' },
 		{ displayName: 'Buyer Name', name: 'buyerName', type: 'string', required: true, default: '', displayOptions: d },
 		{ displayName: 'Buyer E-Mail', name: 'buyerEmail', type: 'string', placeholder: 'name@email.com', default: '', displayOptions: d, description: 'Also used as recipient when sending' },
-		{ displayName: 'Buyer VAT ID', name: 'buyerVatId', type: 'string', default: '', displayOptions: d, placeholder: 'DE123456789' },
+		{ displayName: 'Buyer VAT ID', name: 'buyerVatId', type: 'string', default: '', displayOptions: d, placeholder: 'DE987654328' },
 		{ displayName: 'Buyer Street', name: 'buyerStreet', type: 'string', default: '', displayOptions: d },
 		{ displayName: 'Buyer Postcode', name: 'buyerPostcode', type: 'string', default: '', displayOptions: d },
 		{ displayName: 'Buyer City', name: 'buyerCity', type: 'string', default: '', displayOptions: d },
@@ -518,7 +518,7 @@ export const customerFields: INodeProperties[] = [
 			{ displayName: 'Leitweg-ID / Buyer Reference', name: 'buyerReference', type: 'string', default: '' },
 			{ displayName: 'Postcode', name: 'postcode', type: 'string', default: '' },
 			{ displayName: 'Street', name: 'street', type: 'string', default: '' },
-			{ displayName: 'VAT ID', name: 'vatId', type: 'string', default: '', placeholder: 'DE123456789' },
+			{ displayName: 'VAT ID', name: 'vatId', type: 'string', default: '', placeholder: 'DE987654328' },
 		],
 	},
 	...listProperties('customer'),
@@ -553,6 +553,15 @@ export const productFields: INodeProperties[] = [
 			{ displayName: 'SKU', name: 'sku', type: 'string', default: '', description: 'Your product number, unique' },
 			{ displayName: 'Unit', name: 'unit', type: 'string', default: '', description: 'UN/ECE code (C62, HUR …) or a word like "Stunde"' },
 			{ displayName: 'Unit Price (Net)', name: 'unitPrice', type: 'string', default: '', placeholder: '120.00' },
+			{
+				displayName: 'VAT Category',
+				name: 'vatCategory',
+				type: 'options',
+				default: 'S',
+				description: 'Needed with 0 % (Z, E, AE, K, G, O)',
+				options: [{ name: 'AE – Reverse Charge', value: 'AE' }, { name: 'E – Exempt (Give the Reason)', value: 'E' }, { name: 'G – Export Outside the EU', value: 'G' }, { name: 'K – Intra-EU Supply', value: 'K' }, { name: 'O – Not Subject to VAT', value: 'O' }, { name: 'S – Standard Rate (19 % / 7 %)', value: 'S' }, { name: 'Z – Zero Rated', value: 'Z' }],
+			},
+			{ displayName: 'VAT Exemption Reason', name: 'vatExemptionReason', type: 'string', default: '', description: 'With category E: the legal reason, e.g. "Steuerfrei nach § 4 Nr. 14 UStG".' },
 			{ displayName: 'VAT Rate (%)', name: 'vatRate', type: 'string', default: '', placeholder: '19', required: true, description: 'For example 19 or 7. With 0 % also set the VAT category.' },
 		],
 	},
@@ -699,7 +708,7 @@ export const lookupOperations: INodeProperties = {
 };
 
 export const lookupFields: INodeProperties[] = [
-	{ displayName: 'VAT ID', name: 'vatId', type: 'string', required: true, default: '', placeholder: 'DE123456789', displayOptions: show('lookup', ['vatId']) },
+	{ displayName: 'VAT ID', name: 'vatId', type: 'string', required: true, default: '', placeholder: 'DE987654328', displayOptions: show('lookup', ['vatId']) },
 	{ displayName: 'Leitweg-ID', name: 'leitwegId', type: 'string', required: true, default: '', placeholder: '04011000-12345-03', displayOptions: show('lookup', ['leitwegId']) },
 	{ displayName: 'Unit', name: 'unit', type: 'string', required: true, default: '', placeholder: 'Stunde', displayOptions: show('lookup', ['unit']) },
 	{

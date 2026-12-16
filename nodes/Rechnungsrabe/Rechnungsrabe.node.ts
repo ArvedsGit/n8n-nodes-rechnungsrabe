@@ -26,7 +26,7 @@ import {
 	resourceProperty,
 } from './descriptions';
 import type { FileResponse } from './GenericFunctions';
-import { amount, apiRequest, apiRequestAll, customerBody, day, invoiceFromFields, productBody } from './GenericFunctions';
+import { amount, apiRequest, apiRequestAll, customerBody, day, invoiceFromFields, paymentKey, productBody } from './GenericFunctions';
 
 const MIME: Record<string, string> = { pdf: 'application/pdf', xml: 'application/xml', json: 'application/json' };
 
@@ -121,17 +121,30 @@ async function run(
 				}];
 			}
 			const key = (this.getNodeParameter('idempotencyKey', i, '') as string).trim();
-			let invoice = (await apiRequest.call(this, 'POST', '/invoices', {
+			const created = (await apiRequest.call(this, 'POST', '/invoices', {
 				body,
 				headers: key ? { 'Idempotency-Key': key } : undefined,
+				withHeaders: true,
 				itemIndex: i,
-			})) as IDataObject;
-			if (this.getNodeParameter('sendAfterCreate', i, false) && invoice.id && invoice.status === 'created') {
-				const to = (this.getNodeParameter('sendTo', i, '') as string).trim();
-				invoice = await apiRequest.call(this, 'POST', `/invoices/${encodeURIComponent(invoice.id as string)}/send`, {
-					body: { channel: this.getNodeParameter('sendChannel', i, 'auto') as string, ...(to ? { to } : {}) },
-					itemIndex: i,
-				});
+			})) as { body: IDataObject; headers: Record<string, string> };
+			let invoice = created.body;
+			if (this.getNodeParameter('sendAfterCreate', i, false) && invoice.id) {
+				// A re-run with the same Idempotency-Key gets the stored "created" answer of the first run, which may have
+				// sent the invoice already (answer lost): read the current state first, send only a "created" one, and take
+				// ALREADY_SENT as "sent" instead of a failed step (Codex-Runde-4 4-F08)
+				const id = encodeURIComponent(invoice.id as string);
+				const current = async () => (await apiRequest.call(this, 'GET', `/invoices/${id}`, { itemIndex: i })) as IDataObject;
+				const replayed = Object.entries(created.headers).some(([k, v]) => k.toLowerCase() === 'idempotent-replayed' && String(v).toLowerCase() === 'true');
+				if (replayed) invoice = await current();
+				if (invoice.status === 'created') {
+					const to = (this.getNodeParameter('sendTo', i, '') as string).trim();
+					const sent = (await apiRequest.call(this, 'POST', `/invoices/${id}/send`, {
+						body: { channel: this.getNodeParameter('sendChannel', i, 'auto') as string, ...(to ? { to } : {}) },
+						passCodes: ['ALREADY_SENT'],
+						itemIndex: i,
+					})) as IDataObject;
+					invoice = sent.apiError === 'ALREADY_SENT' ? await current() : sent;
+				}
 			}
 			const result: INodeExecutionData = { json: invoice };
 			const download = this.getNodeParameter('downloadFiles', i, 'main') as string;
@@ -144,7 +157,8 @@ async function run(
 			const reference = (this.getNodeParameter('paymentReference', i, '') as string).trim();
 			const date = day(this.getNodeParameter('paymentDate', i, '') as string);
 			const body = { amount: amount(this.getNodeParameter('paymentAmount', i) as string), ...(date ? { date } : {}), ...(reference ? { reference } : {}) };
-			const headers = reference ? { 'Idempotency-Key': reference.slice(0, 200) } : undefined;
+			const key = paymentKey(reference);
+			const headers = key ? { 'Idempotency-Key': key } : undefined;
 			return one(await apiRequest.call(this, 'POST', `/invoices/${id}/payments`, { body, headers, itemIndex: i }));
 		}
 		if (operation === 'cancel') {
