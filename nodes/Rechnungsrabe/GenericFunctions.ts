@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import type {
 	IDataObject,
 	IExecuteFunctions,
@@ -172,13 +172,21 @@ export function apiErrorCode(error: unknown): string | undefined {
 export function listPage(ctx: Ctx, res: unknown, itemIndex?: number): IDataObject[] {
 	const r = res as { data?: unknown; hasMore?: unknown } | null | undefined;
 	const items = r?.data;
-	const broken = !Array.isArray(items) || items.some((x) => typeof x !== 'object' || x === null || Array.isArray(x))
+	// every list entry of these lists (invoices, received invoices, webhooks) has an id: {} or an entry without one
+	// was passed on as a hit (Codex-Runde-6 4-F07)
+	const broken = !Array.isArray(items) || items.some((x) => typeof x !== 'object' || x === null || Array.isArray(x) || !hasId(x))
 		|| typeof r?.hasMore !== 'boolean'
 		|| (r?.hasMore === true && items.length === 0);
 	if (broken) {
-		throw incompleteList(ctx, 'The answer has no valid "data" list or no "hasMore" true/false (or "hasMore" without further items). No partial result is passed on.', itemIndex);
+		throw incompleteList(ctx, 'The answer has no valid "data" list (every entry an object with an "id") or no "hasMore" true/false (or "hasMore" without further items). No partial result is passed on.', itemIndex);
 	}
 	return items as IDataObject[];
+}
+
+/** A list entry with a non-empty text id (the resource id every list of the API returns). */
+function hasId(x: object): boolean {
+	const id = (x as { id?: unknown }).id;
+	return typeof id === 'string' && id.trim() !== '';
 }
 
 function incompleteList(ctx: Ctx, description: string, itemIndex?: number): NodeApiError {
@@ -252,6 +260,21 @@ export function todayBerlin(now = new Date()): string {
 /** ISO timestamp with a zone ("…T22:30:00Z", "…T00:00:00.000+01:00"): date, hour, minute, second, zone. */
 const INSTANT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)$/i;
 
+/** Date with an optional clock time but no zone ("2026-04-30", "2026-04-30T10:15", "2026-04-30 10:15:00"). */
+const LOCAL = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?)?$/;
+
+/** Is hh:mm[:ss] a clock time (00:00–23:59:59)? */
+function realTime(hh: string, mm: string, ss: string | undefined): boolean {
+	return Number(hh) < 24 && Number(mm) < 60 && (ss === undefined || Number(ss) < 60);
+}
+
+/** Is the zone "Z" or an offset within ±14:00 with minutes below 60? */
+function realZone(zone: string): boolean {
+	if (zone.toUpperCase() === 'Z') return true;
+	const h = Number(zone.slice(1, 3)), mi = zone.length > 3 ? Number(zone.slice(-2)) : 0;
+	return mi < 60 && h * 60 + mi <= 14 * 60;
+}
+
 /** Is "YYYY-MM-DD" a day of the calendar (no 31 April, no 29 February outside leap years)? */
 function realDay(d: string): boolean {
 	const y = Number(d.slice(0, 4)), mo = Number(d.slice(5, 7)), dd = Number(d.slice(8, 10));
@@ -275,13 +298,17 @@ export function day(v: unknown): string | undefined {
 		// an impossible calendar day ("2026-04-31") goes to the API as typed and is refused there as a field error;
 		// Date.parse rolled it over to 1 May (Gegenprüfung 4/G13)
 		if (!realDay(date)) return s;
+		// a broken clock time or offset ("+99:99") goes to the API as typed and is refused there; the midnight rule kept
+		// the date of any offset (Codex-Runde-5 4-F08)
+		if (!realTime(hh, mm, ss) || !realZone(zone)) return s;
 		if (hh === '00' && mm === '00' && (ss === undefined || ss === '00')) return date;
 		const z = zone.toUpperCase() === 'Z' ? 'Z' : `${zone.slice(0, 3)}:${zone.length > 3 ? zone.slice(-2) : '00'}`;
 		const ms = Date.parse(`${date}T${hh}:${mm}:${ss ?? '00'}${z}`);
 		return Number.isNaN(ms) ? s : todayBerlin(new Date(ms));
 	}
-	const m = /^(\d{4}-\d{2}-\d{2})/.exec(s);
-	return m ? m[1] : s;
+	// only a whole local date-time keeps its date; "2026-04-30Tkaputt" kept "2026-04-30" (Codex-Runde-5 4-F08)
+	const m = LOCAL.exec(s);
+	return m && realTime(m[2] ?? '00', m[3] ?? '00', m[4]) ? m[1] : s;
 }
 
 function clean<T extends IDataObject>(o: T): T {
@@ -350,7 +377,9 @@ export function invoiceFromFields(f: InvoiceFields): IDataObject {
 	const body: IDataObject = clean({
 		number: f.number,
 		type: f.type,
-		issueDate: day(f.issueDate) ?? todayBerlin(),
+		// empty = the API dates the invoice (today in Berlin, when it is created): a date filled in here changed the body
+		// of a retry after midnight and the Idempotency-Key refused it (Codex-Runde 7 4-F08)
+		issueDate: day(f.issueDate),
 		dueDate: day(f.dueDate),
 		deliveryDate: day(a.deliveryDate),
 		currency: a.currency as string | undefined,
@@ -454,4 +483,20 @@ export function paymentKey(reference: string): string | undefined {
 		return h.toString(16).padStart(8, '0');
 	};
 	return `ref-${fnv(0x811c9dc5)}${fnv(0x01000193)}-${r.length}`;
+}
+
+/**
+ * Marker of the webhooks this node creates, derived from the node's own webhook address: stored in the description, it
+ * proves that a hook on this address was made by the n8n node. A hook set up by hand on the same address has no
+ * marker and is never removed or replaced (Gegenprüfung 7/G12).
+ */
+export function hookMarker(url: string): string {
+	return `[n8n-node ${createHash('sha256').update(url).digest('hex').slice(0, 16)}]`;
+}
+
+/** Description of a webhook made by the node: name of the workflow (cut), then the marker (always complete, ≤ 200). */
+export function hookDescription(workflowName: string, url: string): string {
+	const marker = hookMarker(url);
+	const name = `n8n: ${workflowName}`.slice(0, 200 - marker.length - 1).trimEnd();
+	return `${name} ${marker}`;
 }

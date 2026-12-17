@@ -9,7 +9,7 @@ import type {
 } from 'n8n-workflow';
 import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
-import { apiRequest, listPage, verifySignature, WEBHOOK_EVENTS } from './GenericFunctions';
+import { apiRequest, hookDescription, hookMarker, listPage, verifySignature, WEBHOOK_EVENTS } from './GenericFunctions';
 
 /** Removes a webhook. Only "not found" (404, already gone) is ignored; every other error is thrown. */
 async function deleteWebhook(this: IHookFunctions, id: string): Promise<void> {
@@ -19,6 +19,16 @@ async function deleteWebhook(this: IHookFunctions, id: string): Promise<void> {
 		if (httpStatus(error) === 404) return;
 		// apiRequest already throws a NodeApiError; wrapping it again returns it unchanged
 		throw new NodeApiError(this.getNode(), error as JsonObject);
+	}
+}
+
+/** Same target address (the API stores it in canonical spelling). */
+function sameUrl(stored: unknown, url: string): boolean {
+	if (typeof stored !== 'string') return false;
+	try {
+		return new URL(stored).href === new URL(url).href;
+	} catch {
+		return stored === url;
 	}
 }
 
@@ -87,7 +97,7 @@ export class RechnungsrabeTrigger implements INodeType {
 				// a broken list is an error: as "empty" the webhook was created a second time (Codex-Runde-2 4-F18)
 				const hook = listPage(this, await apiRequest.call(this, 'GET', '/webhooks')).find((w) => w.id === data.webhookId);
 				const same = hook && hook.url === url && JSON.stringify([...((hook.events as string[]) ?? [])].sort()) === JSON.stringify(events);
-				if (same && data.webhookSecret) return true;
+				if (same && typeof data.webhookSecret === 'string' && /^\S+$/.test(data.webhookSecret)) return true;
 				// a failed removal must not go unnoticed: otherwise the old webhook keeps sending next to the new one
 				if (hook) await deleteWebhook.call(this, data.webhookId);
 				delete data.webhookId;
@@ -104,12 +114,33 @@ export class RechnungsrabeTrigger implements INodeType {
 					);
 				}
 				const events = this.getNodeParameter('events') as string[];
-				const res = (await apiRequest.call(this, 'POST', '/webhooks', {
-					body: { url, events, description: `n8n: ${this.getWorkflow().name ?? this.getWorkflow().id ?? ''}`.slice(0, 200) },
-				})) as IDataObject;
+				const body = { url, events, description: hookDescription(String(this.getWorkflow().name ?? this.getWorkflow().id ?? ''), url) };
+				let res = (await apiRequest.call(this, 'POST', '/webhooks', { body, passCodes: ['WEBHOOK_DUPLICATE'] })) as IDataObject;
+				if (res?.apiError === 'WEBHOOK_DUPLICATE') {
+					// Codex-Runde 7 4-F09: the answer of an earlier activation (id + secret) was lost. Without its secret
+					// no event could be checked, so this node's orphan is replaced (new secret). Only a hook that carries
+					// this node's marker is the orphan: a hook set up by hand on the same address keeps its events and
+					// secret, the activation stops with a conflict (Gegenprüfung 7/G12).
+					const onUrl = listPage(this, await apiRequest.call(this, 'GET', '/webhooks')).find((w) => sameUrl(w.url, url));
+					if (!onUrl || typeof onUrl.id !== 'string') {
+						throw new NodeOperationError(this.getNode(), 'Rechnungsrabe reports a webhook for this address, but it is not in the webhook list. Please try again later.');
+					}
+					if (typeof onUrl.description !== 'string' || !onUrl.description.includes(hookMarker(url))) {
+						throw new NodeOperationError(
+							this.getNode(),
+							`A webhook for this n8n address already exists in Rechnungsrabe (${onUrl.id}) and was not created by this node. It is left unchanged. Remove it in Rechnungsrabe or use another workflow.`,
+						);
+					}
+					await deleteWebhook.call(this, onUrl.id);
+					res = (await apiRequest.call(this, 'POST', '/webhooks', { body })) as IDataObject;
+				}
+				if (typeof res?.id !== 'string' || !/^\S+$/.test(res.id) ||
+					typeof res.secret !== 'string' || !/^\S+$/.test(res.secret)) {
+					throw new NodeOperationError(this.getNode(), 'Rechnungsrabe hat unvollständige Registrierungsdaten geliefert. Bitte die Aktivierung erneut versuchen.');
+				}
 				const data = this.getWorkflowStaticData('node') as HookData;
-				data.webhookId = res.id as string;
-				data.webhookSecret = res.secret as string;
+				data.webhookId = res.id;
+				data.webhookSecret = res.secret;
 				return true;
 			},
 

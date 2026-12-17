@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-rechnungsrabe",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "n8n nodes for Rechnungsrabe, the e-invoicing API and HubSpot app: create, validate, send and receive German e-invoices (ZUGFeRD, XRechnung, Peppol)",
   "license": "MIT",
   "homepage": "https://rechnungsrabe.de/api",
@@ -51,9 +51,9 @@
     "n8n-workflow": "*"
   },
   "devDependencies": {
-    "@n8n/node-cli": "^1.5.4",
+    "@n8n/node-cli": "^1.6.4",
     "eslint": "^9.32.0",
-    "n8n-workflow": "^3.5.2",
+    "n8n-workflow": "^3.6.2",
     "prettier": "^3.6.2",
     "typescript": "^5.9.2",
     "vitest": "^3.2.7"

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.5
+
+- Updated the build CLI to `@n8n/node-cli` 1.6.4 and tested against `n8n-workflow` 3.6.2.
+- Invalid clock times and time zone offsets are passed to the API for validation instead of silently turning into a valid invoice date.
+- The trigger rejects incomplete webhook registrations and asks you to retry activation if the webhook ID or secret is missing.
+- Create/check/preview invoice: an empty issue date is no longer filled with today by the node; the API dates the invoice (today in Berlin). A retry after midnight with the same Idempotency-Key now gets the stored invoice instead of `IDEMPOTENCY_KEY_REUSED`.
+- Trigger: when the answer of an earlier activation was lost (the webhook exists, but n8n has no id/secret), activating again replaces this node's own webhook (same address, new secret) instead of failing with `WEBHOOK_DUPLICATE`. Webhooks of other workflows (other addresses) are never touched. Only a webhook the node made itself (marker in its description) is replaced; a webhook set up by hand on the same address stays unchanged and the activation stops with a conflict.
+- "Get many" and the trigger: a list entry without an id (e.g. `{}`) is now an "incomplete list" error instead of being returned as an item.
+
 ## 0.3.4
 
 - README and package description: Rechnungsrabe is also a HubSpot app.
