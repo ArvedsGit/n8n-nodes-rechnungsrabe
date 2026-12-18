@@ -22,6 +22,22 @@ async function deleteWebhook(this: IHookFunctions, id: string): Promise<void> {
 	}
 }
 
+/** Validate the replacement before changing the registration. The API requires a public HTTPS domain. */
+function targetUrl(ctx: IHookFunctions): string {
+	const raw = ctx.getNodeWebhookUrl('default');
+	const url = typeof raw === 'string' ? raw.trim() : '';
+	const parsed = URL.canParse(url) ? new URL(url) : undefined;
+	const host = parsed?.hostname.replace(/\.$/, '') ?? '';
+	if (!parsed || url.length > 500 || !/^https:\/\//i.test(url) || /[\s\p{Cc}\p{Cs}\u202A-\u202E\u2066-\u2069\uFFFE\uFFFF\\]/u.test(url) ||
+		parsed.username || parsed.password || parsed.hash || parsed.port || !host.includes('.') ||
+		/^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+		/(^|\.)(localhost|local|internal|intranet|lan|home|corp|test|invalid|example)$/.test(host)) {
+		throw new NodeOperationError(ctx.getNode(),
+			'Please set WEBHOOK_URL to a valid public HTTPS address for n8n.');
+	}
+	return url;
+}
+
 /** Same target address (the API stores it in canonical spelling). */
 function sameUrl(stored: unknown, url: string): boolean {
 	if (typeof stored !== 'string') return false;
@@ -92,11 +108,11 @@ export class RechnungsrabeTrigger implements INodeType {
 			async checkExists(this: IHookFunctions): Promise<boolean> {
 				const data = this.getWorkflowStaticData('node') as HookData;
 				if (!data.webhookId) return false;
-				const url = this.getNodeWebhookUrl('default');
+				const url = targetUrl(this);
 				const events = [...(this.getNodeParameter('events') as string[])].sort();
-				// a broken list is an error: as "empty" the webhook was created a second time (Codex-Runde-2 4-F18)
+				// a broken list is an error: as "empty" the webhook was created a second time (review round 2, 4-F18)
 				const hook = listPage(this, await apiRequest.call(this, 'GET', '/webhooks')).find((w) => w.id === data.webhookId);
-				const same = hook && hook.url === url && JSON.stringify([...((hook.events as string[]) ?? [])].sort()) === JSON.stringify(events);
+				const same = hook && sameUrl(hook.url, url) && JSON.stringify([...((hook.events as string[]) ?? [])].sort()) === JSON.stringify(events);
 				if (same && typeof data.webhookSecret === 'string' && /^\S+$/.test(data.webhookSecret)) return true;
 				// a failed removal must not go unnoticed: otherwise the old webhook keeps sending next to the new one
 				if (hook) await deleteWebhook.call(this, data.webhookId);
@@ -106,21 +122,15 @@ export class RechnungsrabeTrigger implements INodeType {
 			},
 
 			async create(this: IHookFunctions): Promise<boolean> {
-				const url = this.getNodeWebhookUrl('default') as string;
-				if (!url.startsWith('https://')) {
-					throw new NodeOperationError(
-						this.getNode(),
-						'Rechnungsrabe only sends events to https addresses reachable from the internet. Set WEBHOOK_URL of your n8n instance to a public https address (or use a tunnel).',
-					);
-				}
+				const url = targetUrl(this);
 				const events = this.getNodeParameter('events') as string[];
 				const body = { url, events, description: hookDescription(String(this.getWorkflow().name ?? this.getWorkflow().id ?? ''), url) };
 				let res = (await apiRequest.call(this, 'POST', '/webhooks', { body, passCodes: ['WEBHOOK_DUPLICATE'] })) as IDataObject;
 				if (res?.apiError === 'WEBHOOK_DUPLICATE') {
-					// Codex-Runde 7 4-F09: the answer of an earlier activation (id + secret) was lost. Without its secret
+					// review round 7, 4-F09: the answer of an earlier activation (id + secret) was lost. Without its secret
 					// no event could be checked, so this node's orphan is replaced (new secret). Only a hook that carries
 					// this node's marker is the orphan: a hook set up by hand on the same address keeps its events and
-					// secret, the activation stops with a conflict (Gegenprüfung 7/G12).
+					// secret, the activation stops with a conflict (review round 7, finding G12).
 					const onUrl = listPage(this, await apiRequest.call(this, 'GET', '/webhooks')).find((w) => sameUrl(w.url, url));
 					if (!onUrl || typeof onUrl.id !== 'string') {
 						throw new NodeOperationError(this.getNode(), 'Rechnungsrabe reports a webhook for this address, but it is not in the webhook list. Please try again later.');
@@ -136,7 +146,7 @@ export class RechnungsrabeTrigger implements INodeType {
 				}
 				if (typeof res?.id !== 'string' || !/^\S+$/.test(res.id) ||
 					typeof res.secret !== 'string' || !/^\S+$/.test(res.secret)) {
-					throw new NodeOperationError(this.getNode(), 'Rechnungsrabe hat unvollständige Registrierungsdaten geliefert. Bitte die Aktivierung erneut versuchen.');
+					throw new NodeOperationError(this.getNode(), 'Rechnungsrabe returned incomplete registration data (webhook ID or secret missing). Please try activating again.');
 				}
 				const data = this.getWorkflowStaticData('node') as HookData;
 				data.webhookId = res.id;

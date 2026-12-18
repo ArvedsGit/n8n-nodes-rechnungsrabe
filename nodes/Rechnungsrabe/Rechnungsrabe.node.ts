@@ -131,7 +131,7 @@ async function run(
 			if (this.getNodeParameter('sendAfterCreate', i, false) && invoice.id) {
 				// A re-run with the same Idempotency-Key gets the stored "created" answer of the first run, which may have
 				// sent the invoice already (answer lost): read the current state first, send only a "created" one, and take
-				// ALREADY_SENT as "sent" instead of a failed step (Codex-Runde-4 4-F08)
+				// ALREADY_SENT as "sent" instead of a failed step (review round 4, 4-F08)
 				const id = encodeURIComponent(invoice.id as string);
 				const current = async () => (await apiRequest.call(this, 'GET', `/invoices/${id}`, { itemIndex: i })) as IDataObject;
 				const replayed = Object.entries(created.headers).some(([k, v]) => k.toLowerCase() === 'idempotent-replayed' && String(v).toLowerCase() === 'true');

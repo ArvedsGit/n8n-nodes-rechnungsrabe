@@ -165,15 +165,15 @@ export function apiErrorCode(error: unknown): string | undefined {
 
 /**
  * The items of a list answer ({ data: [...], hasMore }). A missing or broken list is an error, never an empty list:
- * a second page with only {"hasMore": true} ended the search with half the customers as success (Codex-Runde-2 4-F18).
+ * a second page with only {"hasMore": true} ended the search with half the customers as success (review round 2, 4-F18).
  * Every list of the API states "hasMore" as true/false: a page without it is broken too – a missing "hasMore" read as
- * "last page" passed half the list on as success (Codex-Runde-4 4-F07).
+ * "last page" passed half the list on as success (review round 4, 4-F07).
  */
 export function listPage(ctx: Ctx, res: unknown, itemIndex?: number): IDataObject[] {
 	const r = res as { data?: unknown; hasMore?: unknown } | null | undefined;
 	const items = r?.data;
 	// every list entry of these lists (invoices, received invoices, webhooks) has an id: {} or an entry without one
-	// was passed on as a hit (Codex-Runde-6 4-F07)
+	// was passed on as a hit (review round 6, 4-F07)
 	const broken = !Array.isArray(items) || items.some((x) => typeof x !== 'object' || x === null || Array.isArray(x) || !hasId(x))
 		|| typeof r?.hasMore !== 'boolean'
 		|| (r?.hasMore === true && items.length === 0);
@@ -218,7 +218,7 @@ export async function apiRequestAll(
 		out.push(...page);
 		if (!res.hasMore || page.length === 0 || (limit !== undefined && out.length >= limit)) break;
 		// more pages follow: the cursor of the last item must be complete and move on – without a timestamp the loop
-		// stopped and passed half the list on as success (Gegenprüfung 2/43); the same cursor again never ends
+		// stopped and passed half the list on as success (review round 2, finding 43); the same cursor again never ends
 		const last = page[page.length - 1];
 		const nextBefore = last.createdAt ?? last.receivedAt;
 		// the id breaks ties of equal timestamps at a page border
@@ -284,7 +284,7 @@ function realDay(d: string): boolean {
 
 /**
  * Calendar day for the API. Plain dates stay. A point in time with a zone (from an earlier step, e.g. Stripe
- * "2026-03-31T22:30:00Z") is the day in Germany ("2026-04-01") – its date prefix was the UTC day (Codex-Runde-4 4-F10).
+ * "2026-03-31T22:30:00Z") is the day in Germany ("2026-04-01") – its date prefix was the UTC day (review round 4, 4-F10).
  * Local midnight with an offset ("2027-01-15T00:00:00.000+01:00", n8n date picker in any workflow time zone) is the
  * picked calendar day and keeps it. Text without a zone keeps its date; anything else goes to the API unchanged.
  */
@@ -296,17 +296,17 @@ export function day(v: unknown): string | undefined {
 	if (t) {
 		const [, date, hh, mm, ss, zone] = t;
 		// an impossible calendar day ("2026-04-31") goes to the API as typed and is refused there as a field error;
-		// Date.parse rolled it over to 1 May (Gegenprüfung 4/G13)
+		// Date.parse rolled it over to 1 May (review round 4, finding G13)
 		if (!realDay(date)) return s;
 		// a broken clock time or offset ("+99:99") goes to the API as typed and is refused there; the midnight rule kept
-		// the date of any offset (Codex-Runde-5 4-F08)
+		// the date of any offset (review round 5, 4-F08)
 		if (!realTime(hh, mm, ss) || !realZone(zone)) return s;
 		if (hh === '00' && mm === '00' && (ss === undefined || ss === '00')) return date;
 		const z = zone.toUpperCase() === 'Z' ? 'Z' : `${zone.slice(0, 3)}:${zone.length > 3 ? zone.slice(-2) : '00'}`;
 		const ms = Date.parse(`${date}T${hh}:${mm}:${ss ?? '00'}${z}`);
 		return Number.isNaN(ms) ? s : todayBerlin(new Date(ms));
 	}
-	// only a whole local date-time keeps its date; "2026-04-30Tkaputt" kept "2026-04-30" (Codex-Runde-5 4-F08)
+	// only a whole local date-time keeps its date; "2026-04-30Tkaputt" kept "2026-04-30" (review round 5, 4-F08)
 	const m = LOCAL.exec(s);
 	return m && realTime(m[2] ?? '00', m[3] ?? '00', m[4]) ? m[1] : s;
 }
@@ -378,7 +378,7 @@ export function invoiceFromFields(f: InvoiceFields): IDataObject {
 		number: f.number,
 		type: f.type,
 		// empty = the API dates the invoice (today in Berlin, when it is created): a date filled in here changed the body
-		// of a retry after midnight and the Idempotency-Key refused it (Codex-Runde 7 4-F08)
+		// of a retry after midnight and the Idempotency-Key refused it (review round 7, 4-F08)
 		issueDate: day(f.issueDate),
 		dueDate: day(f.dueDate),
 		deliveryDate: day(a.deliveryDate),
@@ -458,7 +458,7 @@ export function productBody(name: string, a: IDataObject): IDataObject {
 		unitPrice: amount(a.unitPrice),
 		unit: str('unit'),
 		vatRate: amount(a.vatRate),
-		// 0 % needs its category (Codex-Test 11-F04)
+		// 0 % needs its category (review test 11, finding F04)
 		vatCategory: str('vatCategory'),
 		vatExemptionReason: str('vatExemptionReason'),
 		description: str('description'),
@@ -468,7 +468,7 @@ export function productBody(name: string, a: IDataObject): IDataObject {
 
 /**
  * Idempotency-Key of a payment from its reference: a reference with spaces or umlauts is no valid header, it becomes
- * "ref-" + a stable hash, so the same reference still records the payment once (Codex-Test 11-F03).
+ * "ref-" + a stable hash, so the same reference still records the payment once (review test 11, finding F03).
  */
 export function paymentKey(reference: string): string | undefined {
 	const r = reference.trim();
@@ -488,7 +488,7 @@ export function paymentKey(reference: string): string | undefined {
 /**
  * Marker of the webhooks this node creates, derived from the node's own webhook address: stored in the description, it
  * proves that a hook on this address was made by the n8n node. A hook set up by hand on the same address has no
- * marker and is never removed or replaced (Gegenprüfung 7/G12).
+ * marker and is never removed or replaced (review round 7, finding G12).
  */
 export function hookMarker(url: string): string {
 	return `[n8n-node ${createHash('sha256').update(url).digest('hex').slice(0, 16)}]`;

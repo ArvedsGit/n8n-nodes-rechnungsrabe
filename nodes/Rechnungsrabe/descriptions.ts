@@ -271,7 +271,7 @@ function fieldModeProperties(): INodeProperties[] {
 							name: 'unit',
 							type: 'string',
 							default: 'C62',
-							description: 'UN/ECE code (C62 piece, HUR hour, DAY day, KGM kg	…) or a word like \'Stück\' or \'hour\'',
+							description: 'UN/ECE code (C62 piece, HUR hour, DAY day, KGM kg	…) or a unit word such as \'piece\' or \'hour\' (German unit words are accepted too)',
 						},
 						{
 							displayName: 'Unit Price (Net)',
@@ -467,7 +467,7 @@ export const receivedFields: INodeProperties[] = [
 ];
 
 // ---------------------------------------------------------------------------------------------
-// Customer and Product (saved records, docs/API.md „Kunden- und Artikelstamm“)
+// Customer and Product (saved records, docs/API.md, section on saved customers and products)
 // ---------------------------------------------------------------------------------------------
 
 function recordOperations(resource: 'customer' | 'product', noun: string): INodeProperties {
@@ -581,7 +581,7 @@ export const productFields: INodeProperties[] = [
 ];
 
 // ---------------------------------------------------------------------------------------------
-// Recurring Invoice (docs/API.md „Wiederkehrende Rechnungen“)
+// Recurring Invoice (docs/API.md, section on recurring invoices)
 // ---------------------------------------------------------------------------------------------
 
 export const recurringOperations: INodeProperties = {

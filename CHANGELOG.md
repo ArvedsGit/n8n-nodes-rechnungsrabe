@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.6
+
+- All messages and code comments are in English: the trigger now says "Rechnungsrabe returned incomplete registration data (webhook ID or secret missing). Please try activating again." and "Please set WEBHOOK_URL to a valid public HTTPS address for n8n."
+
 ## 0.3.5
 
 - Updated the build CLI to `@n8n/node-cli` 1.6.4 and tested against `n8n-workflow` 3.6.2.
