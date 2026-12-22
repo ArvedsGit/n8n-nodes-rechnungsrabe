@@ -551,7 +551,7 @@ export const productFields: INodeProperties[] = [
 			{ displayName: 'Description', name: 'description', type: 'string', default: '' },
 			{ displayName: 'External ID', name: 'externalId', type: 'string', default: '' },
 			{ displayName: 'SKU', name: 'sku', type: 'string', default: '', description: 'Your product number, unique' },
-			{ displayName: 'Unit', name: 'unit', type: 'string', default: '', description: 'UN/ECE code (C62, HUR …) or a word like "Stunde"' },
+			{ displayName: 'Unit', name: 'unit', type: 'string', default: '', description: 'UN/ECE code (C62 piece, HUR hour, …) or a unit word such as "piece" or "hour"' },
 			{ displayName: 'Unit Price (Net)', name: 'unitPrice', type: 'string', default: '', placeholder: '120.00' },
 			{
 				displayName: 'VAT Category',
@@ -702,7 +702,7 @@ export const lookupOperations: INodeProperties = {
 		{ name: 'Check Leitweg-ID', value: 'leitwegId', description: 'Format and check digit of a Leitweg-ID', action: 'Check a leitweg ID' },
 		{ name: 'Check Peppol Reachability', value: 'peppol', description: 'Can the recipient receive XRechnung via Peppol?', action: 'Check peppol reachability' },
 		{ name: 'Check VAT ID', value: 'vatId', description: 'Check digit and EU VIES status of a VAT ID', action: 'Check a VAT ID' },
-		{ name: 'Find Unit Code', value: 'unit', description: 'Turn a word like "Stunde" into the UN/ECE unit code', action: 'Find a unit code' },
+		{ name: 'Find Unit Code', value: 'unit', description: 'Turn a unit word such as "hour" into the UN/ECE unit code', action: 'Find a unit code' },
 	],
 	default: 'vatId',
 };
@@ -710,7 +710,7 @@ export const lookupOperations: INodeProperties = {
 export const lookupFields: INodeProperties[] = [
 	{ displayName: 'VAT ID', name: 'vatId', type: 'string', required: true, default: '', placeholder: 'DE987654328', displayOptions: show('lookup', ['vatId']) },
 	{ displayName: 'Leitweg-ID', name: 'leitwegId', type: 'string', required: true, default: '', placeholder: '04011000-12345-03', displayOptions: show('lookup', ['leitwegId']) },
-	{ displayName: 'Unit', name: 'unit', type: 'string', required: true, default: '', placeholder: 'Stunde', displayOptions: show('lookup', ['unit']) },
+	{ displayName: 'Unit', name: 'unit', type: 'string', required: true, default: '', placeholder: 'hour', displayOptions: show('lookup', ['unit']) },
 	{
 		displayName: 'Look Up By',
 		name: 'peppolBy',

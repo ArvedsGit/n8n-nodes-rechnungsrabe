@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.7
+
+- Remaining German wording is now English: the product Unit field ("UN/ECE code (C62 piece, HUR hour, …) or a unit word such as \"piece\" or \"hour\""), the Find Unit Code action and its placeholder, and the comments in all icon files.
+- WEBHOOK_URL with a port other than 443 is rejected on purpose (the Rechnungsrabe API only delivers webhooks to public HTTPS addresses on the default port, as protection against server-side request forgery). The error message now says so.
+
 ## 0.3.6
 
 - All messages and code comments are in English: the trigger now says "Rechnungsrabe returned incomplete registration data (webhook ID or secret missing). Please try activating again." and "Please set WEBHOOK_URL to a valid public HTTPS address for n8n."

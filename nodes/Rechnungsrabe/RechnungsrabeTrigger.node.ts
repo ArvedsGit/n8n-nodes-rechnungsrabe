@@ -33,7 +33,7 @@ function targetUrl(ctx: IHookFunctions): string {
 		/^\d+\.\d+\.\d+\.\d+$/.test(host) ||
 		/(^|\.)(localhost|local|internal|intranet|lan|home|corp|test|invalid|example)$/.test(host)) {
 		throw new NodeOperationError(ctx.getNode(),
-			'Please set WEBHOOK_URL to a valid public HTTPS address for n8n.');
+			'Please set WEBHOOK_URL to a valid public HTTPS address for n8n on the default port 443 (no other port, no IP address, no user or password).');
 	}
 	return url;
 }

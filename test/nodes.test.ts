@@ -725,7 +725,13 @@ describe('Rechnungsrabe Trigger', () => {
 
 	it('refuses an http webhook address before calling the API', async () => {
 		const ctx = { ...context({ events: ['invoice.sent'] }, () => undefined), getNodeWebhookUrl: () => 'http://localhost:5678/webhook/x' };
-		await expect(hooks.create.call(ctx as never)).rejects.toThrow('Please set WEBHOOK_URL to a valid public HTTPS address for n8n.');
+		await expect(hooks.create.call(ctx as never)).rejects.toThrow('Please set WEBHOOK_URL to a valid public HTTPS address for n8n on the default port 443');
+		expect(ctx.calls).toHaveLength(0);
+	});
+
+	it('names the port rule when WEBHOOK_URL has another port (the API only calls port 443)', async () => {
+		const ctx = { ...context({ events: ['invoice.sent'] }, () => undefined), getNodeWebhookUrl: () => 'https://n8n.example.org:8443/webhook/x' };
+		await expect(hooks.create.call(ctx as never)).rejects.toThrow(/default port 443 \(no other port/);
 		expect(ctx.calls).toHaveLength(0);
 	});
 });
