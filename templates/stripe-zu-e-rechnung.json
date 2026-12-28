@@ -24,20 +24,76 @@
     },
     {
       "parameters": {
+        "url": "=https://api.stripe.com/v1/invoices/{{ $json.data.object.id }}/lines",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "100"
+            },
+            {
+              "name": "expand[]",
+              "value": "data.taxes.tax_rate_details.tax_rate"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-11-18.endive"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Stripe: Positionen mit Steuersätzen laden",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        0
+      ],
+      "credentials": {
+        "stripeApi": {
+          "id": "",
+          "name": "Stripe"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Stripe invoice + its lines (with tax rates) → invoice for the Rechnungsrabe API.\n// Anything that cannot be mapped for certain stops here, before an invoice is created or sent.\nconst invoice = $('Stripe: Rechnung bezahlt').item.json.data.object;\nconst lines = $json.data;\nconst currency = String(invoice.currency).toUpperCase();\nconst stop = (reason) => {\n  throw new Error(`Stripe-Rechnung ${invoice.number || invoice.id}: ${reason} Es wurde keine E-Rechnung erzeugt.`);\n};\n\nif (!Array.isArray(lines) || lines.length === 0) stop('Stripe hat keine Positionen geliefert.');\nif ($json.has_more !== false) stop('Die Rechnung hat mehr als 100 Positionen.');\nif (new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits !== 2) {\n  stop(`Die Währung ${currency} wird von dieser Vorlage nicht unterstützt.`);\n}\n\n// All amounts are whole cents. Halves are rounded away from zero, also for credits.\nconst round = (n) => Math.sign(n) * Math.round(Math.abs(n));\nconst text = (cents) => (cents / 100).toFixed(2);\n\nconst vatOf = (line, where) => {\n  const taxes = line.taxes || [];\n  if (taxes.length > 1) stop(`${where} hat mehrere Steuersätze.`);\n  const tax = taxes[0];\n  if (invoice.customer_tax_exempt === 'reverse' || tax?.taxability_reason === 'reverse_charge') {\n    if (tax && tax.amount !== 0) stop(`${where} ist als Reverse-Charge gekennzeichnet, enthält aber Umsatzsteuer.`);\n    return { percent: 0, fields: { vatRate: '0', vatCategory: 'AE' } };\n  }\n  // No tax in Stripe: no rate is made up. The API accepts this only for small businesses (§ 19 UStG in the settings).\n  if (!tax) return { percent: 0, fields: {} };\n  const percent = tax.tax_rate_details?.tax_rate?.percentage;\n  if (typeof percent !== 'number') stop(`Der Steuersatz von ${where} konnte nicht gelesen werden.`);\n  if (typeof tax.taxable_amount !== 'number') stop(`Der Nettobetrag von ${where} fehlt in Stripe.`);\n  if (percent === 0 || (tax.amount === 0 && Math.abs((tax.taxable_amount * percent) / 100) >= 1)) {\n    stop(`${where} ist ohne Umsatzsteuer berechnet. Der Grund (z. B. steuerfrei oder Ausfuhr) lässt sich aus Stripe nicht sicher übernehmen.`);\n  }\n  return { percent, tax, fields: { vatRate: String(percent) } };\n};\n\nconst netByRate = {};\nconst stripeVat = [];\nconst apiLines = lines.map((line, i) => {\n  const where = `Position ${i + 1}`;\n  const vat = vatOf(line, where);\n  let discount = (line.discount_amounts || []).reduce((sum, d) => sum + d.amount, 0);\n  let amount = line.amount;\n  if (vat.tax?.tax_behavior === 'inclusive') {\n    // Prices include VAT: Stripe names the net amount after the discount, the discount itself is gross\n    discount = round((discount * 100) / (100 + vat.percent));\n    amount = vat.tax.taxable_amount + discount;\n  }\n  if (discount < 0 || amount <= 0) {\n    // The API takes a discount only on lines above zero: credits carry their final amount\n    amount -= discount;\n    discount = 0;\n  }\n  const key = JSON.stringify(vat.fields);\n  netByRate[key] = netByRate[key] || { percent: vat.percent, net: 0 };\n  netByRate[key].net += amount - discount;\n  stripeVat.push(vat.tax?.amount);\n\n  // Price with 2 to 6 decimals that gives exactly Stripe's amount; otherwise one unit with the quantity in the name\n  let name = line.description;\n  let quantity = Number(line.quantity_decimal ?? line.quantity ?? 1) || 1;\n  let price = round((Math.abs(amount) * 1e4) / quantity);\n  if (Number(quantity.toFixed(6)) !== quantity || Math.abs((price * quantity) / 1e4 - Math.abs(amount)) > 0.49) {\n    name = `${name} (Menge: ${quantity})`;\n    quantity = 1;\n    price = Math.abs(amount) * 1e4;\n  }\n  return {\n    name,\n    // Six decimals: \"1.234\" would be ambiguous (thousands separator) and is refused by the API\n    quantity: Number.isInteger(quantity) ? String(amount < 0 ? -quantity : quantity) : (amount < 0 ? -quantity : quantity).toFixed(6),\n    unit: 'C62',\n    unitPrice: price % 1e4 === 0 ? (price / 1e6).toFixed(2) : (price / 1e6).toFixed(6),\n    ...(discount > 0 ? { discount: text(discount) } : {}),\n    ...vat.fields,\n  };\n});\n\n// The e-invoice must show the amounts the customer has paid.\nlet net = 0;\nlet total = 0;\nfor (const group of Object.values(netByRate)) {\n  net += group.net;\n  total += group.net + round((group.net * group.percent) / 100);\n}\nif (total !== invoice.total) {\n  // One cent off, e.g. 9.99 including 19 % VAT = 8.39 + 1.60: hand over Stripe's VAT per line. The API accepts only rounding differences.\n  total = net + stripeVat.reduce((sum, vat) => sum + (vat ?? 0), 0);\n  apiLines.forEach((line, i) => {\n    if (stripeVat[i] !== undefined) line.vatAmount = text(stripeVat[i]);\n  });\n}\nif (total !== invoice.total || (typeof invoice.total_excluding_tax === 'number' && net !== invoice.total_excluding_tax)) {\n  stop(`Die Summe der Positionen (${text(total)} ${currency}) stimmt nicht mit Stripe überein (${text(invoice.total)} ${currency}).`);\n}\n\nreturn {\n  json: {\n    stripeInvoiceId: invoice.id,\n    invoice: {\n      number: invoice.number,\n      issueDate: DateTime.fromSeconds(invoice.created, { zone: 'Europe/Berlin' }).toISODate(),\n      externalId: 'stripe:' + invoice.id,\n      currency,\n      buyer: {\n        name: invoice.customer_name,\n        email: invoice.customer_email,\n        vatId: (invoice.customer_tax_ids || [])[0]?.value,\n        address: {\n          line1: invoice.customer_address?.line1,\n          postcode: invoice.customer_address?.postal_code,\n          city: invoice.customer_address?.city,\n          country: invoice.customer_address?.country,\n        },\n      },\n      lines: apiLines,\n      notes: ['Bereits bezahlt über Stripe.'],\n    },\n  },\n};"
+      },
+      "name": "Rechnung zusammenstellen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ]
+    },
+    {
+      "parameters": {
         "resource": "invoice",
         "operation": "create",
         "inputMode": "json",
-        "invoiceJson": "={{ JSON.stringify({\n  number: $json.data.object.number,\n  issueDate: DateTime.fromSeconds($json.data.object.created, { zone: 'Europe/Berlin' }).toISODate(),\n  externalId: 'stripe:' + $json.data.object.id,\n  currency: $json.data.object.currency.toUpperCase(),\n  buyer: {\n    name: $json.data.object.customer_name,\n    email: $json.data.object.customer_email,\n    vatId: ($json.data.object.customer_tax_ids || [])[0]?.value,\n    address: {\n      line1: $json.data.object.customer_address?.line1,\n      postcode: $json.data.object.customer_address?.postal_code,\n      city: $json.data.object.customer_address?.city,\n      country: $json.data.object.customer_address?.country\n    }\n  },\n  lines: $json.data.object.lines.data.map(l => ({\n    name: l.description,\n    quantity: String(l.quantity || 1),\n    unit: 'C62',\n    unitPrice: String(+(l.amount / 100 / (l.quantity || 1)).toFixed(6)),\n    vatRate: '19'\n  })),\n  notes: ['Bereits bezahlt über Stripe.']\n}) }}",
+        "invoiceJson": "={{ JSON.stringify($json.invoice) }}",
         "sendAfterCreate": true,
         "sendChannel": "auto",
         "downloadFiles": "main",
-        "idempotencyKey": "={{ 'stripe-' + $json.data.object.id }}"
+        "idempotencyKey": "={{ 'stripe-' + $json.stripeInvoiceId }}"
       },
       "name": "E-Rechnung erzeugen und senden",
       "type": "n8n-nodes-rechnungsrabe.rechnungsrabe",
       "typeVersion": 1,
       "position": [
-        280,
+        840,
         0
       ],
       "credentials": {
@@ -50,6 +106,28 @@
   ],
   "connections": {
     "Stripe: Rechnung bezahlt": {
+      "main": [
+        [
+          {
+            "node": "Stripe: Positionen mit Steuersätzen laden",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: Positionen mit Steuersätzen laden": {
+      "main": [
+        [
+          {
+            "node": "Rechnung zusammenstellen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rechnung zusammenstellen": {
       "main": [
         [
           {
@@ -66,6 +144,6 @@
   },
   "meta": {
     "templateCredsSetupCompleted": false,
-    "description": "Bezahlte Stripe-Rechnung → gültige E-Rechnung (Nummer aus Stripe), automatisch per Peppol oder E-Mail. Steuersatz und Preise (netto/brutto) vor dem Einsatz an Ihre Stripe-Einstellungen anpassen."
+    "description": "Bezahlte Stripe-Rechnung → gültige E-Rechnung (Nummer aus Stripe), automatisch per Peppol oder E-Mail. Steuersatz, Reverse-Charge, Rabatte und Brutto- oder Nettopreise kommen aus Stripe. Lässt sich eine Rechnung nicht sicher übernehmen, hält der Ablauf mit einer Meldung an und erzeugt nichts. Kleinunternehmer (§ 19 UStG) tragen das in den Rechnungsrabe-Einstellungen ein."
   }
 }
